@@ -16,18 +16,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-      - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bunx tsc --noEmit -p .
-      - run: bun test
+      - run: cargo test --locked
       - name: Build
         run: |
+          # Panic messages embed source paths; keep the build machine's out.
+          REXSIM_VERSION="${GITHUB_REF_NAME#v}" RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=." cargo build --release --locked
           mkdir dist
-          bun build src/main.ts --compile --target=bun-darwin-arm64 --define "REXSIM_VERSION=\"${GITHUB_REF_NAME#v}\"" --outfile dist/rexsim
-          cp LICENSE THIRD_PARTY_NOTICES dist/
-          tar -czf rexsim-darwin-arm64.tar.gz -C dist rexsim LICENSE THIRD_PARTY_NOTICES
+          cp target/release/rexsim LICENSE THIRD_PARTY_NOTICES dist/
+          # No owner names, extended attributes or gzip timestamp in the archive.
+          tar --uid 0 --gid 0 --uname root --gname wheel --no-xattrs --no-mac-metadata -cf - -C dist rexsim LICENSE THIRD_PARTY_NOTICES | gzip -n9 > rexsim-darwin-arm64.tar.gz
           shasum -a 256 rexsim-darwin-arm64.tar.gz > rexsim-darwin-arm64.tar.gz.sha256
       - name: Publish
         run: gh release create "$GITHUB_REF_NAME" rexsim-darwin-arm64.tar.gz rexsim-darwin-arm64.tar.gz.sha256 --verify-tag --generate-notes
