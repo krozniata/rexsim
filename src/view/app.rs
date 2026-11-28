@@ -1,0 +1,770 @@
+use super::animate::animate;
+use super::chrome::draw_chrome;
+use super::layout::{Rect, compute_layout, compute_solo_layout};
+use super::phone::{Action, Connection, Phone, State, ViewFrame};
+use super::pointer::Pointer;
+use super::screenshot::send_screenshot;
+use super::sidebar::{Sidebar, mark_shut_down, panel_col, sidebar_key, toggle_sidebar};
+use super::theme::{DARK, LIGHT, Palette, color_of, luminance, sgr};
+use crate::device::{self, Device, label, resolve};
+use crate::error::{Error, Result};
+use crate::keys;
+use crate::show::{self, Reply};
+use crate::terminal::input::{self, InputEvent, Key};
+use crate::terminal::kitty::{self, Placer};
+use crate::terminal::term::{Size, Terminal};
+use crate::upgrade::available_upgrade;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+pub struct Options {
+    pub ids: Vec<String>,
+    pub agent: String,
+    pub version: String,
+}
+
+pub enum AppEvent {
+    Input(InputEvent),
+    Ready,
+    Failure { id: u64, err: Error },
+    Winch,
+    Tick,
+    Wheel,
+    Dialed(Connection),
+    Error(String),
+    Show { keys: Vec<String>, reply: oneshot::Sender<Reply> },
+    Upgrade(String),
+    Quit,
+}
+
+const STATUS_TIME: Duration = Duration::from_millis(4000);
+const STREAM_FPS: f64 = 60.0;
+const THUMB_FPS: f64 = 10.0;
+const FETCH_TIMEOUT: Duration = Duration::from_millis(200);
+const THEME_TIMEOUT: Duration = Duration::from_millis(300);
+const THEME_RETRY: Duration = Duration::from_millis(50);
+
+fn named_key(name: &str) -> Option<u32> {
+    Some(match name {
+        "enter" => keys::KEY_ENTER,
+        "backspace" => keys::KEY_BACKSPACE,
+        "tab" => keys::KEY_TAB,
+        "esc" => keys::KEY_ESCAPE,
+        "up" => keys::KEY_UP,
+        "down" => keys::KEY_DOWN,
+        "left" => keys::KEY_LEFT,
+        "right" => keys::KEY_RIGHT,
+        _ => return None,
+    })
+}
+
+pub async fn run(opts: Options) -> Result<()> {
+    let t = Terminal::open()?;
+    let mut a = App::new(t, opts);
+    for kind in [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()] {
+        let mut s = signal(kind)?;
+        let abort = a.abort.clone();
+        let tx = a.tx.clone();
+        tokio::spawn(async move {
+            s.recv().await;
+            abort.cancel();
+            let _ = tx.send(AppEvent::Quit);
+        });
+    }
+    {
+        let mut s = signal(SignalKind::window_change())?;
+        let tx = a.tx.clone();
+        tokio::spawn(async move {
+            while s.recv().await.is_some() {
+                let _ = tx.send(AppEvent::Winch);
+            }
+        });
+    }
+    let tx = a.tx.clone();
+    input::spawn(move |ev| {
+        let _ = tx.send(AppEvent::Input(ev));
+    });
+    let res = a.run().await;
+    a.stop_timers();
+    let aborted = a.abort.is_cancelled();
+    if let Err(e) = &res
+        && !aborted
+    {
+        a.fatal(&e.0).await;
+    }
+    for p in a.phones.iter_mut() {
+        p.close().await;
+    }
+    kitty::remove_temps();
+    a.t.close();
+    if aborted { Ok(()) } else { res }
+}
+
+pub struct App {
+    pub t: Terminal,
+    pub opts: Options,
+    pub abort: CancellationToken,
+    pub tx: UnboundedSender<AppEvent>,
+    rx: UnboundedReceiver<AppEvent>,
+    pub size: Size,
+
+    pub pal: &'static Palette,
+    pub phones: Vec<Phone>,
+    pub focus: Option<u64>,
+    pub solo: bool,
+    added: u64,
+    syncs: u32,
+    pub sidebar: Option<Sidebar>,
+    ready: Arc<AtomicBool>,
+    tick: Option<tokio::task::JoinHandle<()>>,
+    serving: Option<show::Serving>,
+    pointer: Pointer,
+    /// Placements of removed phones, deleted on the next redraw.
+    pub gone: Vec<Placer>,
+    quit: bool,
+
+    pub status: String,
+    pub status_until: Option<Instant>,
+    pub upgrade: Option<String>,
+}
+
+impl App {
+    fn new(t: Terminal, opts: Options) -> App {
+        let (tx, rx) = unbounded_channel();
+        App {
+            t,
+            opts,
+            abort: CancellationToken::new(),
+            tx,
+            rx,
+            size: Size::default(),
+            pal: &DARK,
+            phones: Vec::new(),
+            focus: None,
+            solo: false,
+            added: 0,
+            syncs: 0,
+            sidebar: None,
+            ready: Arc::new(AtomicBool::new(false)),
+            tick: None,
+            serving: None,
+            pointer: Pointer::default(),
+            gone: Vec::new(),
+            quit: false,
+            status: String::new(),
+            status_until: None,
+            upgrade: None,
+        }
+    }
+
+    async fn run(&mut self) -> Result<()> {
+        self.update_size();
+        self.t.enable_input();
+        self.serve();
+        {
+            let (tx, version) = (self.tx.clone(), self.opts.version.clone());
+            tokio::spawn(async move {
+                if let Some(v) = available_upgrade(&version).await {
+                    let _ = tx.send(AppEvent::Upgrade(v));
+                }
+            });
+        }
+        self.detect_theme().await;
+        self.message("Looking for devices…");
+        let first = self.first_devices().await?;
+        self.focus = self.add(first).first().copied();
+        self.update_size();
+        self.relayout();
+        if self.phones.is_empty() {
+            toggle_sidebar(self, "").await;
+        }
+
+        let tx = self.tx.clone();
+        self.tick = Some(tokio::spawn(async move {
+            let mut iv = tokio::time::interval(Duration::from_secs(1));
+            iv.tick().await;
+            loop {
+                iv.tick().await;
+                if tx.send(AppEvent::Tick).is_err() {
+                    return;
+                }
+            }
+        }));
+        loop {
+            let Some(ev) = self.rx.recv().await else { return Ok(()) };
+            match ev {
+                AppEvent::Quit => return Ok(()),
+                AppEvent::Failure { id, err } => self.stream_failed(id, err).await,
+                AppEvent::Ready => {
+                    self.ready.store(false, Ordering::SeqCst);
+                    for i in 0..self.phones.len() {
+                        if let Some(f) = self.phones[i].take_latest() {
+                            self.paint(i, f);
+                        }
+                    }
+                }
+                AppEvent::Input(ev) => {
+                    self.handle(ev).await;
+                    if self.quit {
+                        return Ok(());
+                    }
+                }
+                AppEvent::Winch => {
+                    if self.update_size() {
+                        self.relayout();
+                    }
+                }
+                AppEvent::Tick => {
+                    if self.size_changed() {
+                        self.relayout();
+                    } else {
+                        draw_chrome(self);
+                    }
+                }
+                AppEvent::Wheel => {
+                    let mut p = std::mem::take(&mut self.pointer);
+                    p.flush_wheel(self);
+                    self.pointer = p;
+                }
+                AppEvent::Dialed(c) => self.dial_done(c).await,
+                AppEvent::Error(text) => self.flash(&text),
+                AppEvent::Show { keys, reply } => {
+                    let r = self.show(&keys).await;
+                    let _ = reply.send(r);
+                }
+                AppEvent::Upgrade(v) => self.upgrade = Some(v),
+            }
+        }
+    }
+
+    fn stop_timers(&mut self) {
+        if let Some(t) = self.tick.take() {
+            t.abort();
+        }
+        self.pointer.stop();
+        if let Some(s) = self.serving.take() {
+            s.stop();
+        }
+    }
+
+    /// Serves from the start, so a second `rexsim show` during startup reuses this pane.
+    fn serve(&mut self) {
+        let Ok(session) = std::env::var("REX_SESSION") else { return };
+        if session.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let res = show::control_path(&session).and_then(|path| {
+            show::serve(&path, move |req, reply| {
+                let _ = tx.send(AppEvent::Show { keys: req.show, reply });
+            })
+        });
+        match res {
+            Ok(s) => self.serving = Some(s),
+            Err(e) => self.flash(&format!("rexsim show can't reach this pane: {e}")),
+        }
+    }
+
+    async fn first_devices(&mut self) -> Result<Vec<Device>> {
+        let devices = device::devices(&self.abort).await?;
+        if !self.opts.ids.is_empty() {
+            return resolve(&devices, &self.opts.ids);
+        }
+        if devices.is_empty() {
+            return Err(Error::new("no simulators or emulators are available; add one in Xcode or Android Studio"));
+        }
+        Ok(devices.into_iter().filter(|d| d.booted).collect())
+    }
+
+    /// A stopped phone is replaced, since a test run may have restarted its device.
+    async fn show(&mut self, keys: &[String]) -> Reply {
+        let wanted = match device::devices(&self.abort).await.and_then(|d| resolve(&d, keys)) {
+            Ok(w) => w,
+            Err(e) => return Reply::Err(e.0),
+        };
+        let stale: Vec<u64> = self
+            .phones
+            .iter()
+            .filter(|p| matches!(p.state, State::Failed { .. }) && wanted.iter().any(|d| d.id == p.device.id))
+            .map(|p| p.id)
+            .collect();
+        for id in stale {
+            self.forget(id);
+        }
+        let fresh: Vec<Device> = wanted.iter().filter(|d| !self.phones.iter().any(|p| p.device.id == d.id)).cloned().collect();
+        let added = self.add(fresh);
+        if let Some(p) = self.phones.iter().find(|p| p.device.id == wanted[0].id) {
+            self.focus = Some(p.id);
+        }
+        if self.phones.len() < 2 {
+            self.solo = false;
+        }
+        if self.sidebar.is_some() {
+            toggle_sidebar(self, "").await;
+        } else {
+            self.relayout();
+        }
+        let names = wanted.iter().map(label).collect::<Vec<_>>().join(", ");
+        Reply::Ok(if added.is_empty() { format!("already showing {names}") } else { format!("showing {names}") })
+    }
+
+    /// Each phone gets fresh image ids, so a closed phone's images can't pass for a new one's.
+    pub fn add(&mut self, devices: Vec<Device>) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for d in devices {
+            let id = self.added;
+            let mut p = Phone::new(id, d);
+            p.placer.base = (self.added * 2) as u32;
+            p.border.base = 1_000_000 + (self.added * 2) as u32;
+            self.added += 1;
+            p.connect(&self.abort, self.tx.clone());
+            self.phones.push(p);
+            ids.push(id);
+        }
+        ids
+    }
+
+    async fn dial_done(&mut self, c: Connection) {
+        let Some(i) = self.index(c.id) else {
+            if let Ok(s) = c.result {
+                s.close().await;
+            }
+            return;
+        };
+        let mut warning = None;
+        match c.result {
+            Ok(session) => {
+                warning = session.warning().map(String::from);
+                let (itx, mut irx) = unbounded_channel::<Action>();
+                let (s, etx) = (session.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    while let Some(a) = irx.recv().await {
+                        let r = match a {
+                            Action::Touch(x, y, d) => s.touch(x, y, d).await,
+                            Action::Home => s.home().await,
+                            Action::Rotate => s.rotate().await,
+                            Action::Key(c, sh) => s.key(c, sh).await,
+                            Action::Text(t) => s.text(&t).await,
+                        };
+                        if let Err(e) = r {
+                            let _ = etx.send(AppEvent::Error(e.0));
+                        }
+                    }
+                });
+                self.phones[i].input = Some(itx);
+                self.phones[i].state = State::Ready { session };
+            }
+            Err(e) => self.phones[i].state = State::Failed { reason: e.0, session: None },
+        }
+        self.relayout();
+        if let Some(w) = warning {
+            let msg = format!("{} {w}", self.phones[i].device.name);
+            self.flash(&msg);
+        }
+        if matches!(self.phones[i].state, State::Failed { .. }) {
+            let id = self.phones[i].device.id.clone();
+            self.offer_devices(&id).await;
+        }
+    }
+
+    async fn stream_failed(&mut self, id: u64, err: Error) {
+        let Some(i) = self.index(id) else { return };
+        self.phones[i].fail(err.0.clone());
+        let msg = format!("{}: {}", self.phones[i].device.name, err.0);
+        self.flash(&msg);
+        let did = self.phones[i].device.id.clone();
+        self.offer_devices(&did).await;
+    }
+
+    async fn offer_devices(&mut self, stopped: &str) {
+        if self.sidebar.is_some() || self.phones.iter().any(|p| !matches!(p.state, State::Failed { .. })) {
+            return;
+        }
+        toggle_sidebar(self, stopped).await;
+    }
+
+    fn update_size(&mut self) -> bool {
+        match self.t.size() {
+            Ok(s) => {
+                self.size = s;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// A new pane can settle its pixel size without a SIGWINCH.
+    fn size_changed(&mut self) -> bool {
+        let old = self.size;
+        self.update_size() && old != self.size
+    }
+
+    /// Rex ignores a colour query in a new pane's first milliseconds, so it is asked again.
+    async fn detect_theme(&mut self) {
+        self.pal = &DARK;
+        let deadline = tokio::time::Instant::now() + THEME_TIMEOUT;
+        let mut held = Vec::new();
+        'ask: while tokio::time::Instant::now() < deadline {
+            self.t.write("\x1b]11;?\x1b\\");
+            self.t.flush();
+            let retry = (tokio::time::Instant::now() + THEME_RETRY).min(deadline);
+            loop {
+                let ev = match tokio::time::timeout_at(retry, self.rx.recv()).await {
+                    Ok(Some(ev)) => ev,
+                    Ok(None) => break 'ask,
+                    Err(_) => continue 'ask,
+                };
+                match ev {
+                    AppEvent::Quit => {
+                        held.push(AppEvent::Quit);
+                        break 'ask;
+                    }
+                    AppEvent::Input(InputEvent::Osc(text)) if text.starts_with("11;") => {
+                        if let Some(c) = color_of(&text[3..])
+                            && luminance(c) > 0.5
+                        {
+                            self.pal = &LIGHT;
+                        }
+                        break 'ask;
+                    }
+                    ev @ AppEvent::Show { .. } => held.push(ev),
+                    _ => {}
+                }
+            }
+        }
+        for ev in held {
+            let _ = self.tx.send(ev);
+        }
+    }
+
+    fn message(&mut self, text: &str) {
+        let line = format!("{}{text}", sgr(&[self.pal.dim]));
+        self.splash(&line);
+    }
+
+    /// Clears the screen to the title and a line below it.
+    fn splash(&mut self, below: &str) {
+        let s = format!("\x1b[0m\x1b[2J\x1b[2;3H{}◆ rexsim\x1b[0m\x1b[4;3H{below}\x1b[0m", sgr(&[self.pal.accent, "1"]));
+        self.t.write(&s);
+        self.t.flush();
+    }
+
+    /// Rex closes the pane when rexsim exits, so the error waits for a key.
+    async fn fatal(&mut self, text: &str) {
+        kitty::clear_all(&mut self.t);
+        let lines = format!("{}{text}\x1b[6;3H{}Press any key to close.", sgr(&[self.pal.err]), sgr(&[self.pal.dim]));
+        self.splash(&lines);
+        while let Some(ev) = self.rx.recv().await {
+            match ev {
+                AppEvent::Input(InputEvent::Key(_)) | AppEvent::Quit => return,
+                AppEvent::Show { reply, .. } => {
+                    let _ = reply.send(Reply::Err(text.to_string()));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn paint(&mut self, i: usize, f: ViewFrame) {
+        let p = &mut self.phones[i];
+        let resized = p.current.as_ref().is_none_or(|c| c.width != f.width || c.height != f.height);
+        p.current = Some(f.clone());
+        if resized {
+            self.relayout();
+            return;
+        }
+        if p.rect.cols == 0 {
+            return;
+        }
+        let payload = match kitty::write_temp(&f.pix) {
+            Ok(p) => p,
+            Err(e) => {
+                self.flash(&e.0);
+                return;
+            }
+        };
+        self.begin_sync();
+        let p = &mut self.phones[i];
+        let b = p.rect;
+        p.placer.place(&mut self.t, &payload, 32, f.width, f.height, b.col, b.row, b.cols, b.rows, 0);
+        self.end_sync();
+    }
+
+    /// In solo mode the focused phone comes first, then the rest in ⌃N order.
+    pub fn visible(&self) -> Vec<usize> {
+        let n = self.phones.len();
+        if !self.solo {
+            return (0..n).collect();
+        }
+        let i = self.focus_index();
+        (i..n).chain(0..i).collect()
+    }
+
+    fn phone_area(&self) -> Size {
+        let mut s = self.size;
+        if self.sidebar.is_some() {
+            s.cols = panel_col(self);
+            s.width = (s.cols as f64 * self.size.cell_width()) as usize;
+        }
+        s
+    }
+
+    pub fn layout(&mut self) {
+        for p in self.phones.iter_mut() {
+            p.frame = Rect::EMPTY;
+            p.rect = Rect::EMPTY;
+        }
+        let shown = self.visible();
+        if shown.is_empty() {
+            return;
+        }
+        let aspects: Vec<f64> = shown.iter().map(|&i| self.phones[i].aspect()).collect();
+        let area = self.phone_area();
+        let placements = if self.solo { compute_solo_layout(&area, aspects[0], &aspects[1..]) } else { compute_layout(&area, &aspects) };
+        for (k, pl) in placements.into_iter().flatten().enumerate() {
+            let p = &mut self.phones[shown[k]];
+            p.frame = pl.frame;
+            p.rect = pl.rect;
+        }
+    }
+
+    /// Images replace their predecessors; clearing the screen first would flash.
+    pub fn relayout(&mut self) {
+        self.begin_sync();
+        for p in self.phones.iter_mut() {
+            p.border_key.clear();
+        }
+        for mut placer in self.gone.drain(..) {
+            placer.delete(&mut self.t);
+        }
+        self.t.write("\x1b[0m\x1b[2J");
+        self.layout();
+        draw_chrome(self);
+        for i in 0..self.phones.len() {
+            let p = &mut self.phones[i];
+            if p.rect.cols == 0 {
+                p.placer.delete(&mut self.t);
+                p.border.delete(&mut self.t);
+                p.pause_stream();
+                continue;
+            }
+            let s = p.want_scale(None);
+            let fps = if self.solo && Some(p.id) != self.focus { THUMB_FPS } else { STREAM_FPS };
+            if (s != p.scale || fps != p.fps) && p.session().is_some() {
+                p.scale = s;
+                self.stream(i, fps);
+            }
+            if let Some(c) = self.phones[i].current.clone() {
+                self.paint(i, c);
+            }
+        }
+        self.end_sync();
+    }
+
+    fn stream(&mut self, i: usize, fps: f64) {
+        let tx = self.tx.clone();
+        self.phones[i].start_stream(&self.abort, fps, &self.ready, tx);
+    }
+
+    /// Synchronized output (mode 2026). Nests, so a relayout lands as one update.
+    pub fn begin_sync(&mut self) {
+        if self.syncs == 0 {
+            self.t.write("\x1b[?2026h");
+        }
+        self.syncs += 1;
+    }
+
+    pub fn end_sync(&mut self) {
+        self.syncs -= 1;
+        if self.syncs == 0 {
+            self.t.write("\x1b[?2026l");
+            self.t.flush();
+        }
+    }
+
+    pub fn flash(&mut self, text: &str) {
+        self.status = text.to_string();
+        self.status_until = Some(Instant::now() + STATUS_TIME);
+        draw_chrome(self);
+    }
+
+    pub fn send(&self, id: u64, a: Action) {
+        if let Some(tx) = self.phones.iter().find(|p| p.id == id).and_then(|p| p.input.as_ref()) {
+            let _ = tx.send(a);
+        }
+    }
+
+    pub fn index(&self, id: u64) -> Option<usize> {
+        self.phones.iter().position(|p| p.id == id)
+    }
+
+    pub fn phone_mut(&mut self, id: u64) -> Option<&mut Phone> {
+        self.phones.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn focus_phone(&self) -> Option<&Phone> {
+        self.focus.and_then(|id| self.phones.iter().find(|p| p.id == id))
+    }
+
+    async fn handle(&mut self, ev: InputEvent) {
+        match ev {
+            InputEvent::Key(k) => self.key(k).await,
+            InputEvent::Paste(text) => {
+                if self.sidebar.is_none()
+                    && let Some(id) = self.focus
+                    && self.usable(id)
+                {
+                    self.send(id, Action::Text(text));
+                }
+            }
+            InputEvent::Mouse(m) => {
+                let mut p = std::mem::take(&mut self.pointer);
+                p.mouse(self, m).await;
+                self.pointer = p;
+            }
+            InputEvent::Osc(_) => {}
+        }
+    }
+
+    async fn key(&mut self, k: Key) {
+        if self.sidebar.is_some() && sidebar_key(self, &k).await {
+            return;
+        }
+        match k.name.as_str() {
+            "ctrl+c" => {
+                self.quit = true;
+                return;
+            }
+            "ctrl+f" => self.toggle_solo().await,
+            "ctrl+n" => self.focus_next().await,
+            "ctrl+o" => toggle_sidebar(self, "").await,
+            _ => {}
+        }
+        let Some(id) = self.focus else { return };
+        if !self.usable(id) {
+            return;
+        }
+        match k.name.as_str() {
+            "ctrl+b" => self.send(id, Action::Home),
+            "ctrl+s" => {
+                let Some(p) = self.phone_mut(id) else { return };
+                let (name, session) = (p.device.name.clone(), p.session());
+                if let Some(s) = session {
+                    send_screenshot(self, &name, s).await;
+                }
+            }
+            "ctrl+r" => self.send(id, Action::Rotate),
+            "" => self.send(id, Action::Text(k.rune)),
+            name => {
+                if let Some(code) = named_key(name) {
+                    self.send(id, Action::Key(code, false));
+                }
+            }
+        }
+    }
+
+    fn usable(&mut self, id: u64) -> bool {
+        let Some(p) = self.phones.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        let msg = match &p.state {
+            State::Connecting { .. } => format!("{} is still connecting", p.device.name),
+            State::Failed { reason, .. } => format!("{}: {reason}", p.device.name),
+            State::Ready { .. } => return true,
+        };
+        self.flash(&msg);
+        false
+    }
+
+    fn forget(&mut self, id: u64) {
+        if let Some(mut p) = self.take_phone(id) {
+            tokio::spawn(async move { p.close().await });
+        }
+    }
+
+    /// Takes a phone out of the pane; its image goes with the next redraw.
+    fn take_phone(&mut self, id: u64) -> Option<Phone> {
+        let mut p = self.phones.remove(self.index(id)?);
+        p.border.delete(&mut self.t);
+        self.gone.push(std::mem::take(&mut p.placer));
+        Some(p)
+    }
+
+    pub fn restart(&mut self, id: u64) -> u64 {
+        let device = self.phones[self.index(id).unwrap()].device.clone();
+        self.forget(id);
+        self.add(vec![device])[0]
+    }
+
+    pub fn remove_phone(&mut self, id: u64) {
+        let Some(i) = self.index(id) else { return };
+        let Some(mut p) = self.take_phone(id) else { return };
+        if self.focus == Some(id) {
+            self.focus = self.phones.get(i.min(self.phones.len().saturating_sub(1))).map(|p| p.id);
+        }
+        if self.phones.len() < 2 {
+            self.solo = false;
+        }
+        let device = p.device.clone();
+        mark_shut_down(self, &device.id);
+        self.flash(&format!("Shutting down {}", device.name));
+        tokio::spawn(async move {
+            p.close().await;
+            device::shutdown(&p.device);
+        });
+    }
+
+    pub fn focus_index(&self) -> usize {
+        self.focus.and_then(|id| self.index(id)).unwrap_or(0)
+    }
+
+    async fn toggle_solo(&mut self) {
+        if self.phones.len() < 2 {
+            return;
+        }
+        animate(self, |a| a.solo = !a.solo).await;
+    }
+
+    async fn focus_next(&mut self) {
+        let n = self.phones.len();
+        if n < 2 {
+            return;
+        }
+        let id = self.phones[(self.focus_index() + 1) % n].id;
+        self.select(id).await;
+    }
+
+    /// A thumbnail's frames are small, so it streams at its new size before it glides.
+    pub async fn select(&mut self, id: u64) {
+        if self.focus == Some(id) {
+            return;
+        }
+        if !self.solo {
+            self.set_focus(id);
+            return;
+        }
+        let big = self.focus_phone().map(|p| p.rect.h).unwrap_or(0.0);
+        let Some(i) = self.index(id) else { return };
+        if self.phones[i].session().is_some() && big > 0.0 {
+            self.phones[i].scale = self.phones[i].want_scale(Some(big));
+            self.stream(i, STREAM_FPS);
+            self.phones[i].frame_due(FETCH_TIMEOUT).await;
+            if let Some(f) = self.phones[i].take_latest() {
+                self.phones[i].current = Some(f);
+            }
+        }
+        animate(self, move |a| a.focus = Some(id)).await;
+    }
+
+    pub fn set_focus(&mut self, id: u64) {
+        if self.focus != Some(id) {
+            self.focus = Some(id);
+            draw_chrome(self);
+        }
+    }
+}
