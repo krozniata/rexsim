@@ -1,12 +1,25 @@
 use super::app::App;
-use super::layout::{CAPTION_ROWS, GAP_COLS};
-use super::phone::State;
-use super::pixels::corner_radius;
-use super::pixels::{capsule, rgb_of, rounded_outline};
-use super::sidebar::{draw_sidebar, panel_col};
-use super::theme::{Palette, Rgb, sgr};
+use super::layout::GAP_COLS;
+use super::phone::{Phone, State};
+use super::picker::draw_picker;
+use super::theme::{Palette, sgr};
 use crate::device::Platform;
 use std::time::Instant;
+
+/// The tabs and the rule below them.
+pub const TOP_ROWS: usize = 2;
+const ADD: &str = "+";
+/// Room kept for the count of tabs that don't fit, as in " …12 ".
+const MORE_COLS: usize = 5;
+/// Columns the focus mark spans per column of screen.
+const MARK_SHARE: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tab {
+    All,
+    Phone(u64),
+    Add,
+}
 
 pub fn width(s: &str) -> usize {
     s.chars().count()
@@ -23,205 +36,292 @@ pub fn clip(s: &str, n: usize) -> String {
     r[..n.saturating_sub(1)].iter().collect::<String>() + "…"
 }
 
+/// A key in a square chip, padded by a cell on each side.
+pub fn kbd(pal: &Palette, key: &str) -> String {
+    format!("{} {key} \x1b[0m", sgr(&[pal.chip, pal.text, "1"]))
+}
+
 pub fn draw_chrome(a: &mut App) {
     let s = a.size;
     if s.rows < 4 || s.cols < 20 {
         return;
     }
     a.begin_sync();
-    draw_header(a);
+    draw_tabs(a);
     for i in a.visible() {
         draw_frame(a, i);
     }
-    if a.phones.is_empty() && a.sidebar.is_none() {
+    if a.phones.is_empty() && a.picker.is_none() {
         let dim = sgr(&[a.pal.dim]);
-        a.t.write(&format!("\x1b[3;3H{dim}Press ⌃O to choose a device"));
+        a.t.write(&format!("\x1b[{};3H{dim}Press {}{dim} to choose a device", TOP_ROWS + 2, kbd(a.pal, "ctrl+o")));
     }
-    // Before taking the sidebar out, or panel_col would put it past the edge.
-    let col = panel_col(a);
-    if let Some(mut sb) = a.sidebar.take() {
-        draw_sidebar(a, Some(&mut sb), col, col);
-        a.sidebar = Some(sb);
-    }
+    draw_picker(a);
     draw_footer(a);
     a.t.write("\x1b[0m");
     a.end_sync();
 }
 
-fn draw_header(a: &mut App) {
-    let accent = sgr(&[a.pal.accent, "1"]);
-    a.t.write(&format!("\x1b[1;1H\x1b[0m\x1b[2K {accent}◆ rexsim"));
+/// The tab shown, which is All in the grid.
+pub fn active_tab(a: &App) -> Option<Tab> {
+    if a.phones.len() >= 2 && !a.solo {
+        return Some(Tab::All);
+    }
+    a.focus_phone().map(|p| Tab::Phone(p.id))
 }
 
-pub fn platform_accent(pal: &Palette, platform: Platform) -> &'static str {
-    if platform == Platform::Android { pal.android } else { pal.accent }
+/// All only once there are two phones to put in a grid.
+pub fn tab_order(a: &App) -> Vec<Tab> {
+    let mut tabs = if a.phones.len() >= 2 { vec![Tab::All] } else { vec![] };
+    tabs.extend(a.phones.iter().map(|p| Tab::Phone(p.id)));
+    tabs
 }
 
-/// Captions clear only their own width, since a thumbnail can sit to the right.
-fn draw_frame(a: &mut App, i: usize) {
+/// Notes where each tab lands, for clicks.
+pub fn draw_tabs(a: &mut App) {
+    let pal = a.pal;
+    let cols = a.size.cols;
+    let tabs = tab_order(a);
+    let active = active_tab(a);
+    let names: Vec<String> = tabs
+        .iter()
+        .map(|t| match t {
+            Tab::Phone(id) => a.phones.iter().find(|p| p.id == *id).map(|p| p.device.name.clone()).unwrap_or_default(),
+            _ => "All".to_string(),
+        })
+        .collect();
+    let room = cols.saturating_sub(1 + width(ADD) + 2);
+    let full: usize = names.iter().map(|n| width(n) + 2).sum();
+    let each = if full > room && !tabs.is_empty() { (room / tabs.len()).saturating_sub(2).max(3) } else { usize::MAX };
+    let texts: Vec<String> = names.iter().map(|n| format!(" {} ", clip(n, each))).collect();
+    let widths: Vec<usize> = texts.iter().map(|t| width(t)).collect();
+    let fixed = usize::from(tabs.first() == Some(&Tab::All));
+    let at = active.and_then(|t| tabs.iter().position(|&u| u == t)).unwrap_or(0);
+    let (lo, hi) = tab_window(&widths, fixed, at, room);
+    let shown: Vec<usize> = (0..fixed).chain(lo..hi).collect();
+
+    let mut out = String::from("\x1b[1;1H\x1b[0m\x1b[2K ");
+    let mut rule = format!("\x1b[2;1H\x1b[0m\x1b[2K{}─", sgr(&[pal.frame]));
+    let mut col = 1;
+    a.tab_hits.clear();
+    for k in shown {
+        let (tab, text) = (&tabs[k], &texts[k]);
+        let n = widths[k];
+        let phone = match tab {
+            Tab::Phone(id) => a.phones.iter().find(|p| p.id == *id),
+            _ => None,
+        };
+        let style = if Some(*tab) == active {
+            sgr(&[pal.chip, pal.text, "1"])
+        } else if phone.is_some_and(|p| matches!(p.state, State::Failed { .. })) {
+            sgr(&[pal.err])
+        } else if phone.is_some_and(|p| Some(p.id) == a.focus) {
+            sgr(&[pal.text])
+        } else {
+            sgr(&[pal.dim])
+        };
+        out.push_str(&format!("{style}{text}\x1b[0m"));
+        let under = if Some(*tab) == active {
+            format!("{}{}", sgr(&[pal.accent]), "━".repeat(n))
+        } else {
+            format!("{}{}", sgr(&[pal.frame]), "─".repeat(n))
+        };
+        rule.push_str(&under);
+        a.tab_hits.push((col, col + n, *tab));
+        col += n;
+    }
+    let hidden = tabs.len() - fixed - (hi - lo);
+    if hidden > 0 {
+        // A click goes to the nearest tab that doesn't fit.
+        let next = if hi < tabs.len() { hi } else { lo - 1 };
+        let text = format!(" …{hidden} ");
+        let n = width(&text);
+        out.push_str(&format!("{}{text}\x1b[0m", sgr(&[pal.dim])));
+        rule.push_str(&format!("{}{}", sgr(&[pal.frame]), "─".repeat(n)));
+        a.tab_hits.push((col, col + n, tabs[next]));
+        col += n;
+    }
+    rule.push_str(&format!("{}{}", sgr(&[pal.frame]), "─".repeat(cols.saturating_sub(col + 1))));
+    let add = cols - 1 - width(ADD);
+    if a.upgrade.is_some() {
+        let note = "Update available: run ";
+        let cmd = "rexsim upgrade";
+        let n = width(note) + width(cmd) + 2;
+        if col + n <= add {
+            out.push_str(&format!("\x1b[1;{}H{}{note}{}{cmd}", add - n + 1, sgr(&[pal.upgrade]), sgr(&[pal.upgrade, "1"])));
+        }
+    }
+    out.push_str(&format!("\x1b[1;{}H{}{ADD}", add + 1, sgr(&[pal.dim])));
+    a.tab_hits.push((add, add + width(ADD), Tab::Add));
+    a.t.write(&out);
+    a.t.write(&rule);
+}
+
+fn starting(p: &Phone) -> &'static str {
+    if p.device.booted { "connecting…" } else { "booting…" }
+}
+
+/// Tabs lo..hi, after the first `fixed`, fit in room along with the active one,
+/// keeping MORE_COLS for a count when some don't.
+fn tab_window(widths: &[usize], fixed: usize, active: usize, room: usize) -> (usize, usize) {
+    let base: usize = widths[..fixed].iter().sum();
+    let fits = |lo: usize, room: usize| {
+        let (mut used, mut hi) = (base, lo);
+        while hi < widths.len() && used + widths[hi] <= room {
+            used += widths[hi];
+            hi += 1;
+        }
+        hi
+    };
+    let hi = fits(fixed, room);
+    if hi == widths.len() {
+        return (fixed, hi);
+    }
+    let room = room.saturating_sub(MORE_COLS);
+    let mut lo = fixed;
+    loop {
+        let hi = fits(lo, room);
+        if active < hi || lo >= active {
+            return (lo, hi.max(lo));
+        }
+        lo += 1;
+    }
+}
+
+/// The name, and how the device is doing when it isn't streaming.
+pub fn caption(a: &App, i: usize) -> Vec<(String, String)> {
     let p = &a.phones[i];
-    let f = p.frame;
-    if f.cols < 3 {
+    let pal = a.pal;
+    let name = |style: String| (p.device.name.clone(), style);
+    let detail = |text: &str| ("  ".to_string() + text, sgr(&[pal.dim]));
+    match &p.state {
+        State::Failed { .. } => vec![name(sgr(&[pal.err, "1"]))],
+        State::Connecting { .. } => vec![name(sgr(&[pal.dim])), detail(starting(p))],
+        State::Ready { .. } if Some(p.id) == a.focus => vec![name(sgr(&[pal.accent, "1"]))],
+        State::Ready { .. } => vec![name(sgr(&[pal.dim]))],
+    }
+}
+
+/// In the grid, a mark under the focused phone and a name under each. Both clear
+/// only their own width, since a neighbour can sit close by.
+fn draw_frame(a: &mut App, i: usize) {
+    let f = a.phones[i].frame;
+    let r = a.phones[i].rect;
+    if f.cols < 3 || a.solo || a.phones.len() < 2 {
         return;
     }
-    let focused = Some(p.id) == a.focus && !a.solo && a.visible().len() > 1;
     let pal = a.pal;
-    let accent = platform_accent(pal, p.device.platform);
-    let name = p.device.name.clone();
-    let mut name_style = sgr(&[pal.text, "1"]);
-    let detail = match &p.state {
-        State::Failed { reason, .. } => {
-            name_style = sgr(&[pal.err, "1"]);
-            reason.clone()
-        }
-        State::Connecting { .. } => (if p.device.booted { "connecting…" } else { "booting…" }).to_string(),
-        State::Ready { session } => {
-            if focused {
-                name_style = sgr(&[accent, "1"]);
-            }
-            session.os().to_string()
-        }
-    };
-    draw_border(a, i, focused);
-
-    let bottom = f.row + f.rows - 1 - CAPTION_ROWS;
+    let mark_row = r.row + r.rows;
+    let name_row = mark_row + 1;
     let room = f.cols + GAP_COLS - 1;
     let left = (f.col as i64 - GAP_COLS as i64 / 2 + 1).max(0) as usize;
     let clear = " ".repeat(room.min(a.size.cols.saturating_sub(left)));
-    let dim = sgr(&[pal.dim]);
-    let line = |a: &mut App, row: usize, text: &str, style: &str| {
-        let text = clip(text, room);
-        let start = (f.col + (f.cols.saturating_sub(width(&text))) / 2).max(left);
-        a.t.write(&format!("\x1b[{row};{}H\x1b[0m{clear}\x1b[{row};{}H{style}{text}\x1b[0m", left + 1, start + 1));
-    };
-    line(a, bottom + 2, &name, &name_style);
-    line(a, bottom + 3, &detail, &dim);
-}
+    let centre = |n: usize| (r.col + r.cols.saturating_sub(n) / 2).max(left);
 
-/// An image, since box-drawing characters can't round a corner by more than a
-/// cell. Concentric with the screen's corners; redrawn only when its look changes.
-fn draw_border(a: &mut App, i: usize, focused: bool) {
-    let pal = a.pal;
-    let size = a.size;
-    let p = &mut a.phones[i];
-    let color = if focused { platform_accent(pal, p.device.platform) } else { pal.frame };
-    let side = p.session().map(|s| s.top()).unwrap_or(0);
-    let f = p.frame;
-    let key = format!("{},{},{},{}|{color}|{side}", f.col, f.row, f.cols, f.rows);
-    if key == p.border_key {
-        return;
+    let mut out = format!("\x1b[{};{}H\x1b[0m{clear}", mark_row + 1, left + 1);
+    if Some(a.phones[i].id) == a.focus {
+        let n = (r.cols / MARK_SHARE).max(3).min(r.cols);
+        out.push_str(&format!("\x1b[{};{}H{}{}", mark_row + 1, centre(n) + 1, sgr(&[pal.accent]), "━".repeat(n)));
     }
-    p.border_key = key;
-
-    let (cw, ch) = (size.cell_width(), size.cell_height());
-    let rows = f.rows - CAPTION_ROWS;
-    let w = (f.cols as f64 * cw).round() as usize;
-    let h = (rows as f64 * ch).round() as usize;
-    let gap = 0.5 * cw.min(ch);
-    let stroke = 1.5f64.max((cw.min(ch) / 8.0).round());
-    let b = p.rect;
-    let left = b.x - f.x - gap;
-    let top = b.y - f.y - gap;
-    let right = left + b.w + 2.0 * gap;
-    let bottom = top + b.h + 2.0 * gap;
-    let r = corner_radius(b.w as usize, b.h as usize, p.device.platform) + gap;
-    let rgb = rgb_of(color);
-    let mut pix = rounded_outline(w, h, left, top, right, bottom, r, stroke, rgb);
-    draw_earpiece(&mut pix, w, h, (left, top, right, bottom), side, stroke, rgb);
-    let img = crate::terminal::kitty::Image { pix, format: 32, width: w, height: h };
-    if let Err(e) = p.border.draw(&mut a.t, &img, f.col, f.row, f.cols, rows, 1) {
-        a.flash(&e.0);
+    let mut segs = caption(a, i);
+    let mut used = 0;
+    for s in segs.iter_mut() {
+        s.0 = clip(&s.0, room - used);
+        used += width(&s.0);
     }
-}
-
-/// Marks the device's top as an earpiece would.
-fn draw_earpiece(
-    pix: &mut [u8],
-    w: usize,
-    h: usize,
-    (left, top, right, bottom): (f64, f64, f64, f64),
-    side: usize,
-    stroke: f64,
-    color: Rgb,
-) {
-    let thick = stroke * 2.5;
-    let cx = (left + right) / 2.0;
-    let cy = (top + bottom) / 2.0;
-    if side.is_multiple_of(2) {
-        let y = if side == 0 { top } else { bottom };
-        let half = (right - left) / 10.0;
-        capsule(pix, w, h, cx - half, y, cx + half, y, thick, color);
-    } else {
-        let x = if side == 1 { right } else { left };
-        let half = (bottom - top) / 10.0;
-        capsule(pix, w, h, x, cy - half, x, cy + half, thick, color);
+    out.push_str(&format!("\x1b[{};{}H\x1b[0m{clear}\x1b[{};{}H", name_row + 1, left + 1, name_row + 1, centre(used) + 1));
+    for (text, style) in segs {
+        out.push_str(&format!("{style}{text}"));
     }
-}
-
-fn draw_footer(a: &mut App) {
-    let rows = a.size.rows;
-    a.t.write(&format!("\x1b[{rows};1H\x1b[0m\x1b[2K "));
-    let room = a.size.cols.saturating_sub(2);
-    if a.status_until.is_some_and(|t| Instant::now() < t) {
-        let s = format!("{}{}", sgr(&[a.pal.accent]), clip(&a.status, room));
-        a.t.write(&s);
-        return;
-    }
-    let groups = hint_groups(a);
-    let used = draw_hints(a, room, &groups);
-    let Some(_) = a.upgrade else { return };
-    let note = "Update available! Run ";
-    let cmd = "rexsim upgrade";
-    let n = width(note) + width(cmd);
-    if used + n <= room {
-        let s = format!("\x1b[{rows};{}H{}{note}{}{cmd}", a.size.cols - n, sgr(&[a.pal.upgrade]), sgr(&[a.pal.upgrade, "1"]));
-        a.t.write(&s);
-    }
+    out.push_str("\x1b[0m");
+    a.t.write(&out);
 }
 
 type Hint = (&'static str, &'static str);
+/// Styled text, and hints with the place each takes in reading order.
+type FooterParts = (Vec<(String, String)>, Vec<(Hint, usize)>);
 
-fn hint_groups(a: &App) -> Vec<Vec<Hint>> {
-    if a.sidebar.is_some() {
-        return vec![vec![("↑↓", "move"), ("space", "show or hide"), ("esc", "close")]];
+/// The focused device on the left and the keys that fit on the right.
+pub fn draw_footer(a: &mut App) {
+    let rows = a.size.rows;
+    let cols = a.size.cols;
+    let pal = a.pal;
+    a.t.write(&format!("\x1b[{rows};1H\x1b[0m\x1b[2K"));
+    let room = cols.saturating_sub(2);
+    if a.status_until.is_some_and(|t| Instant::now() < t) {
+        let s = format!("\x1b[{rows};2H{}{}", sgr(&[pal.accent]), clip(&a.status, room));
+        a.t.write(&s);
+        return;
     }
-    let Some(focus) = a.focus_phone() else {
-        return vec![vec![("⌃O", "devices")]];
-    };
-    let mut device: Vec<Hint> = vec![("⌃B", "home"), ("⌃R", "rotate"), ("⌃S", "screenshot")];
-    if focus.device.platform == Platform::Android {
-        device.insert(1, ("esc", "back"));
+    let (left, hints) = footer_parts(a);
+    let mut used: usize = left.iter().map(|s| width(&s.0)).sum();
+    let mut picked = vec![false; hints.len()];
+    let mut right = 0;
+    for (k, ((key, label), _)) in hints.iter().enumerate() {
+        let n = width(key) + 2 + 1 + width(label) + if right > 0 { 2 } else { 0 };
+        if used + 2 + right + n <= room {
+            picked[k] = true;
+            right += n;
+        }
     }
-    let mut rexsim: Vec<Hint> = vec![("⌃F", "focus"), ("⌃N", "next"), ("⌃O", "devices")];
-    if a.phones.len() < 2 {
-        rexsim.drain(..2);
+    used = 0;
+    let mut out = format!("\x1b[{rows};2H");
+    for (text, style) in &left {
+        let t = clip(text, room - used);
+        used += width(&t);
+        out.push_str(&format!("{style}{t}\x1b[0m"));
     }
-    vec![device, rexsim]
+    out.push_str(&format!("\x1b[{rows};{}H", cols - right));
+    let mut first = true;
+    for (_, key, label) in hint_order(&hints, &picked) {
+        if !first {
+            out.push_str("  ");
+        }
+        first = false;
+        out.push_str(&format!("{}{} {label}\x1b[0m", kbd(pal, key), sgr(&[pal.dim])));
+    }
+    a.t.write(&out);
 }
 
-/// Returns the columns used.
-fn draw_hints(a: &mut App, room: usize, groups: &[Vec<Hint>]) -> usize {
-    let mut used = 0;
-    for (i, group) in groups.iter().enumerate() {
-        if i > 0 {
-            if used + 3 > room {
-                return used;
-            }
-            let s = format!("{}│  ", sgr(&[a.pal.frame]));
-            a.t.write(&s);
-            used += 3;
-        }
-        for (key, label) in group {
-            let n = width(key) + 1 + width(label) + 3;
-            if used + n > room {
-                return used;
-            }
-            let s = format!("{}{key} {}{label}   ", sgr(&[a.pal.text, "1"]), sgr(&[a.pal.dim]));
-            a.t.write(&s);
-            used += n;
-        }
+/// Hints come in the order they are dropped from; they show in reading order.
+fn hint_order(hints: &[(Hint, usize)], picked: &[bool]) -> Vec<(usize, &'static str, &'static str)> {
+    let mut v: Vec<(usize, &str, &str)> = hints.iter().zip(picked).filter(|(_, p)| **p).map(|(((k, l), o), _)| (*o, *k, *l)).collect();
+    v.sort_by_key(|h| h.0);
+    v
+}
+
+fn footer_parts(a: &App) -> FooterParts {
+    let pal = a.pal;
+    let dim = sgr(&[pal.dim]);
+    if a.picker.is_some() {
+        let hints = vec![(("esc", "close"), 2), (("enter", "show or hide"), 1), (("↑↓", "move"), 0)];
+        return (vec![("Type to filter".into(), dim)], hints);
     }
-    used
+    let Some(p) = a.focus_phone() else {
+        return (vec![], vec![(("ctrl+o", "devices"), 0)]);
+    };
+    let mut left = vec![];
+    let grid = a.phones.len() >= 2 && !a.solo;
+    if grid {
+        left.push((p.device.name.clone(), sgr(&[pal.text])));
+        left.push(("  ".into(), String::new()));
+    }
+    left.push(match &p.state {
+        State::Failed { reason, .. } => (reason.clone(), sgr(&[pal.err])),
+        State::Connecting { .. } => (starting(p).into(), dim),
+        State::Ready { session } => (session.os().to_string(), dim),
+    });
+    let mut hints = vec![(("ctrl+o", "devices"), 7)];
+    if a.phones.len() >= 2 {
+        hints.push((("shift+tab", "next tab"), 6));
+    }
+    hints.push((("ctrl+s", "screenshot"), 4));
+    hints.push((("ctrl+b", "home"), 1));
+    hints.push((("ctrl+r", "rotate"), 3));
+    if p.device.platform == Platform::Android {
+        hints.push((("esc", "back"), 2));
+    }
+    hints.push((("ctrl+x", "shut down"), 5));
+    (left, hints)
 }
 
 #[cfg(test)]
@@ -233,6 +333,22 @@ mod tests {
         assert_eq!(clip("hello", 10), "hello");
         assert_eq!(clip("hello world", 6), "hello…");
         assert_eq!(clip("hello", 0), "");
-        assert_eq!(width("⌃O é"), 4);
+        assert_eq!(width("↑↓ é"), 4);
+    }
+
+    #[test]
+    fn tabs_keep_the_active_one_in_view() {
+        // All, then five tabs of 10 in 40 columns: 35 after the count.
+        let w = [5, 10, 10, 10, 10, 10];
+        assert_eq!(tab_window(&w, 1, 0, 40), (1, 4));
+        assert_eq!(tab_window(&w, 1, 5, 40), (3, 6));
+        assert_eq!(tab_window(&w, 1, 2, 100), (1, 6));
+    }
+
+    #[test]
+    fn hints_show_in_reading_order() {
+        let hints = [(("a", "x"), 2), (("b", "y"), 0), (("c", "z"), 1)];
+        let order: Vec<&str> = hint_order(&hints, &[true, false, true]).iter().map(|h| h.1).collect();
+        assert_eq!(order, ["c", "a"]);
     }
 }

@@ -1,7 +1,8 @@
 use super::app::{App, AppEvent};
+use super::chrome::TOP_ROWS;
 use super::layout::contains;
 use super::phone::Action;
-use super::sidebar::sidebar_mouse;
+use super::picker::picker_mouse;
 use crate::terminal::input::Mouse;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
@@ -31,7 +32,7 @@ impl Pointer {
     }
 
     pub async fn mouse(&mut self, a: &mut App, m: Mouse) {
-        if sidebar_mouse(a, &m).await {
+        if picker_mouse(a, &m).await || tab_click(a, &m).await {
             return;
         }
         let (mx, my) = (m.x as f64, m.y as f64);
@@ -40,21 +41,16 @@ impl Pointer {
                 return;
             }
             let Some(id) = phone_at(a, mx, my) else { return };
-            if a.solo && Some(id) != a.focus {
-                return;
-            }
             self.drag_wheel(a, id, mx, my, if m.button == 64 { 1.0 } else { -1.0 });
         } else if m.button == 0 && !m.motion && !m.release {
             self.lift(a);
-            let p = phone_at(a, mx, my);
-            if p.is_none() || (a.solo && p != a.focus) {
-                let q = p.or_else(|| a.phones.iter().find(|q| contains(&q.frame, mx, my)).map(|q| q.id));
-                if let Some(q) = q {
-                    a.select(q).await;
+            let Some(id) = phone_at(a, mx, my) else {
+                if let Some(q) = a.phones.iter().find(|q| contains(&q.frame, mx, my)) {
+                    let id = q.id;
+                    a.set_focus(id);
                 }
                 return;
-            }
-            let id = p.unwrap();
+            };
             a.set_focus(id);
             if let Some(ph) = a.phone_mut(id) {
                 ph.touching = true;
@@ -128,6 +124,23 @@ impl Pointer {
             a.send(d.id, Action::Touch(d.x, d.y, false));
         }
     }
+}
+
+/// The tab row takes presses; the rule below it ignores them. Movement and
+/// releases pass through, so a drag from a phone still lifts its finger.
+async fn tab_click(a: &mut App, m: &Mouse) -> bool {
+    let row = (m.y as f64 / a.size.cell_height()) as usize;
+    if row >= TOP_ROWS || m.motion || m.release {
+        return false;
+    }
+    if m.button != 0 || row != 0 {
+        return true;
+    }
+    let col = (m.x as f64 / a.size.cell_width()) as usize;
+    if let Some(&(_, _, tab)) = a.tab_hits.iter().find(|(from, to, _)| (*from..*to).contains(&col)) {
+        a.show_tab(tab).await;
+    }
+    true
 }
 
 fn touch(a: &mut App, id: u64, mx: f64, my: f64, down: bool) {

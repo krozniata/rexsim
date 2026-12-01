@@ -101,10 +101,6 @@ impl Input {
 }
 
 impl IosSession {
-    pub fn top(&self) -> usize {
-        self.turner.top()
-    }
-
     /// Fixed rate while the user acts and for LIVELY after, else frames on change only:
     /// on change leaves 100–250 ms gaps in motion, a fixed rate costs CPU when still.
     pub async fn stream(&self, cancel: CancellationToken, fps: f64, scale: f64, on_frame: OnFrame) -> Error {
@@ -245,10 +241,6 @@ impl Turner {
             }
         }
         held != o
-    }
-
-    pub fn top(&self) -> usize {
-        self.m.lock().unwrap().hold.top()
     }
 
     pub fn unturn(&self, x: f64, y: f64) -> (f64, f64) {

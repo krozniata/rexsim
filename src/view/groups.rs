@@ -14,7 +14,7 @@ pub fn platform_name(p: Platform) -> &'static str {
 }
 
 /// Plainly when all one platform. Devices must already be grouped by platform.
-pub fn group_entries(devices: &[Device]) -> Vec<Entry> {
+pub fn group_entries(devices: &[&Device]) -> Vec<Entry> {
     let mut platforms: Vec<Platform> = Vec::new();
     for d in devices {
         if !platforms.contains(&d.platform) {

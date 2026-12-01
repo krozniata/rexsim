@@ -165,6 +165,9 @@ fn parse_escape(b: &[u8]) -> (Option<InputEvent>, usize) {
     if (b'A'..=b'D').contains(&fin) {
         return (arrow(fin), end + 1);
     }
+    if params.is_empty() && fin == b'Z' {
+        return (named("shift+tab"), end + 1);
+    }
     (None, end + 1)
 }
 
@@ -209,6 +212,7 @@ mod tests {
     fn escapes() {
         assert_eq!(parse(b"\x1b[A"), (key("", "up"), 3));
         assert_eq!(parse(b"\x1bOB"), (key("", "down"), 3));
+        assert_eq!(parse(b"\x1b[Z"), (key("", "shift+tab"), 3));
         assert_eq!(parse(b"\x1b"), (None, 0));
         assert_eq!(parse(b"\x1bx"), (key("", "esc"), 1));
         assert_eq!(parse(b"\x1b[<0;10;20"), (None, 0));
