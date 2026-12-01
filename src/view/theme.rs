@@ -1,7 +1,6 @@
 pub struct Palette {
     pub chip: &'static str,
     pub accent: &'static str,
-    pub android: &'static str,
     pub dim: &'static str,
     pub text: &'static str,
     pub frame: &'static str,
@@ -9,26 +8,25 @@ pub struct Palette {
     pub upgrade: &'static str,
 }
 
+// Zinc neutrals, as in shadcn/ui; the accent is the foreground.
 pub const DARK: Palette = Palette {
-    chip: "48;2;50;50;55",
-    accent: "38;2;10;132;255",
-    android: "38;2;61;220;132",
-    dim: "38;2;142;142;147",
-    text: "38;2;235;235;240",
-    frame: "38;2;72;72;78",
-    err: "38;2;255;69;58",
-    upgrade: "38;2;61;220;132",
+    chip: "48;2;39;39;42",
+    accent: "38;2;250;250;250",
+    dim: "38;2;161;161;170",
+    text: "38;2;250;250;250",
+    frame: "38;2;63;63;70",
+    err: "38;2;239;68;68",
+    upgrade: "38;2;34;197;94",
 };
 
 pub const LIGHT: Palette = Palette {
-    chip: "48;2;222;222;228",
-    accent: "38;2;0;122;255",
-    android: "38;2;20;160;90",
-    dim: "38;2;142;142;147",
-    text: "38;2;28;28;30",
-    frame: "38;2;199;199;204",
-    err: "38;2;255;59;48",
-    upgrade: "38;2;20;160;90",
+    chip: "48;2;244;244;245",
+    accent: "38;2;9;9;11",
+    dim: "38;2;113;113;122",
+    text: "38;2;9;9;11",
+    frame: "38;2;228;228;231",
+    err: "38;2;220;38;38",
+    upgrade: "38;2;22;163;74",
 };
 
 pub fn sgr(params: &[&str]) -> String {

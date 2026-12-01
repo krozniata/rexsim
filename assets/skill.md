@@ -36,5 +36,5 @@ watch:
   the user's input.
 - The user may tap or type in the pane during a run. Keep that in mind when a
   test fails unexpectedly.
-- When the user presses ⌃S in the pane, the path of a screenshot is typed into
+- When the user presses ctrl+s in the pane, the path of a screenshot is typed into
   your input.

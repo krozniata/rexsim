@@ -33,7 +33,7 @@ rex.action{
       end
       return { closed = open }
     end
-    -- The agent's pane receives screenshots sent with ^S.
+    -- The agent's pane receives screenshots sent with ctrl+s.
     return must(rex.session.new_split{
       anchor_id = ctx.block_id,
       direction = "horizontal",

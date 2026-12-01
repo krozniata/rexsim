@@ -1,7 +1,8 @@
 use super::app::App;
-use super::layout::Rect;
+use super::chrome::{caption, clip, draw_footer, draw_tabs, width};
+use super::layout::{FOOTER_ROWS, Rect};
+use super::picker::draw_picker;
 use super::pixels::{blur, in_canvas, thumbnail};
-use super::sidebar::{Sidebar, draw_sidebar, panel_col};
 use crate::terminal::kitty::Image;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -13,7 +14,8 @@ const ANIM_BLUR: f64 = 1.0;
 
 /// Rex doesn't redraw for a moved placement, so each step sends a small copy of
 /// the last frame, placed in pixels on a transparent canvas of whole cells. The
-/// copy blurs mid-move to hide its low resolution.
+/// copy blurs mid-move to hide its low resolution. The tabs, the device list and
+/// the footer show the state after the change; in the grid each name follows its copy.
 pub async fn animate(a: &mut App, change: impl FnOnce(&mut App)) {
     let mut before: HashMap<u64, Rect> = HashMap::new();
     for i in a.visible() {
@@ -22,14 +24,8 @@ pub async fn animate(a: &mut App, change: impl FnOnce(&mut App)) {
             before.insert(p.id, p.rect);
         }
     }
-    let mut panel: Option<Sidebar> = a.sidebar.clone();
-    let panel_from = panel_col(a);
     change(a);
     a.layout();
-    if panel.is_none() {
-        panel = a.sidebar.clone();
-    }
-    let panel_to = panel_col(a);
     let mut movers: Vec<u64> = Vec::new();
     let mut thumbs: HashMap<u64, Image> = HashMap::new();
     for i in a.visible() {
@@ -42,14 +38,13 @@ pub async fn animate(a: &mut App, change: impl FnOnce(&mut App)) {
             thumbs.insert(p.id, thumbnail(&c.pix, c.width, c.height, 32, ANIM_THUMB_HEIGHT));
         }
     }
-    if movers.is_empty() && panel_from == panel_to {
+    if movers.is_empty() {
         a.relayout();
         return;
     }
 
     a.begin_sync();
     for p in a.phones.iter_mut().filter(|p| before.contains_key(&p.id)) {
-        p.border.delete(&mut a.t);
         if p.rect.cols == 0 {
             p.placer.delete(&mut a.t);
         }
@@ -57,16 +52,25 @@ pub async fn animate(a: &mut App, change: impl FnOnce(&mut App)) {
     for mut placer in a.gone.drain(..) {
         placer.delete(&mut a.t);
     }
-    a.t.write("\x1b[0m\x1b[2J");
+    for row in 1..=a.size.rows.saturating_sub(FOOTER_ROWS) {
+        a.t.write(&format!("\x1b[{row};1H\x1b[0m\x1b[2K"));
+    }
+    draw_tabs(a);
+    draw_footer(a);
     a.end_sync();
 
     let start = Instant::now();
-    let mut panel_at = panel_from;
+    let names = !a.solo && a.phones.len() >= 2;
     let mut failure: Option<String> = None;
+    // Row, column and width of each caption line last drawn.
+    let mut drawn: Vec<(usize, usize, usize)> = Vec::new();
     loop {
         let t = (start.elapsed().as_secs_f64() * 1000.0 / ANIM_DURATION).min(1.0);
         let e = 1.0 - (1.0 - t).powi(3);
         a.begin_sync();
+        for (row, col, n) in drawn.drain(..) {
+            a.t.write(&format!("\x1b[{};{}H\x1b[0m{}", row + 1, col + 1, " ".repeat(n)));
+        }
         for &id in &movers {
             let Some(from) = before.get(&id).copied() else { continue };
             let Some(p) = a.phones.iter().find(|p| p.id == id) else { continue };
@@ -82,14 +86,12 @@ pub async fn animate(a: &mut App, change: impl FnOnce(&mut App)) {
                 failure = Some(err.0);
                 break;
             }
+            if names {
+                draw_caption(a, id, &from, &to, e, &mut drawn);
+            }
         }
-        if failure.is_none()
-            && let Some(sb) = panel.as_mut()
-        {
-            let col = (panel_from as f64 + (panel_to as f64 - panel_from as f64) * e).round() as usize;
-            draw_sidebar(a, Some(sb), col, col.min(panel_at));
-            panel_at = col;
-        }
+        // After the names, which may have crossed it.
+        draw_picker(a);
         a.end_sync();
         if let Some(f) = failure.take() {
             a.flash(&f);
@@ -101,6 +103,32 @@ pub async fn animate(a: &mut App, change: impl FnOnce(&mut App)) {
         tokio::time::sleep(ANIM_STEP).await;
     }
     a.relayout();
+}
+
+/// Below the copy, a row down as in the grid.
+fn draw_caption(a: &mut App, id: u64, from: &Rect, to: &Rect, t: f64, drawn: &mut Vec<(usize, usize, usize)>) {
+    let Some(i) = a.phones.iter().position(|p| p.id == id) else { return };
+    let lerp = |a: f64, b: f64| a + (b - a) * t;
+    let (cw, ch) = (a.size.cell_width(), a.size.cell_height());
+    let cx = lerp(from.x + from.w / 2.0, to.x + to.w / 2.0) / cw;
+    let row = (lerp(from.y + from.h, to.y + to.h) / ch).round() as usize + 1;
+    if row + FOOTER_ROWS >= a.size.rows {
+        return;
+    }
+    let segs = caption(a, i);
+    let text: String = segs.iter().map(|s| s.0.as_str()).collect();
+    let n = width(&clip(&text, a.size.cols));
+    let col = ((cx - n as f64 / 2.0).round().max(0.0) as usize).min(a.size.cols - n);
+    let mut out = format!("\x1b[{};{}H", row + 1, col + 1);
+    let mut left = n;
+    for (t, style) in segs {
+        let t = clip(&t, left);
+        left -= width(&t);
+        out.push_str(&format!("{style}{t}"));
+    }
+    out.push_str("\x1b[0m");
+    a.t.write(&out);
+    drawn.push((row, col, n));
 }
 
 struct Step {

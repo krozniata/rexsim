@@ -101,10 +101,6 @@ impl Session {
             Session::Android(e) => e.warning.as_deref(),
         }
     }
-    /// The side, in quarter turns clockwise, that the device's top is on.
-    pub fn top(&self) -> usize {
-        each!(self, s => s.top())
-    }
     pub async fn stream(&self, cancel: CancellationToken, fps: f64, scale: f64, on_frame: OnFrame) -> Error {
         each!(self, s => s.stream(cancel, fps, scale, on_frame).await)
     }

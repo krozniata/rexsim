@@ -3,7 +3,7 @@ use crate::terminal::term::Size;
 pub const MARGIN_COLS: usize = 2;
 pub const GAP_COLS: usize = 4;
 pub const GAP_ROWS: usize = 1;
-pub const CAPTION_ROWS: usize = 2;
+pub const CAPTION_ROWS: usize = 1;
 pub const FOOTER_ROWS: usize = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -45,13 +45,13 @@ fn sub(a: usize, b: usize) -> i64 {
     a as i64 - b as i64
 }
 
-/// Tries every row count and keeps the one whose smallest phone is biggest. Boxes
-/// are whole cells, so they can be off the aspect by up to a cell; touches map
-/// through the same box.
-pub fn compute_layout(s: &Size, aspects: &[f64]) -> Option<Vec<Placement>> {
+/// Below the first `top` rows. Tries every row count and keeps the one whose
+/// smallest phone is biggest. Boxes are whole cells, so they can be off the
+/// aspect by up to a cell; touches map through the same box.
+pub fn compute_layout(s: &Size, top: usize, aspects: &[f64]) -> Option<Vec<Placement>> {
     let (cw, ch) = (s.cell_width(), s.cell_height());
     let avail_cols = sub(s.cols, 2 * MARGIN_COLS);
-    let avail_rows = sub(s.rows, 3 + FOOTER_ROWS);
+    let avail_rows = sub(s.rows, top + 1 + FOOTER_ROWS);
     let n = aspects.len() as i64;
     if n == 0 {
         return None;
@@ -100,7 +100,7 @@ pub fn compute_layout(s: &Size, aspects: &[f64]) -> Option<Vec<Placement>> {
         total_h += heights[row as usize];
     }
     let mut out = vec![Placement::EMPTY; n as usize];
-    let mut y = 2 + 0.max((avail_rows - total_h) / 2);
+    let mut y = top as i64 + 0.max((avail_rows - total_h) / 2);
     for (row, &height) in heights.iter().enumerate() {
         let first = row as i64 * c;
         let last = n.min((row as i64 + 1) * c);
@@ -123,66 +123,6 @@ pub fn compute_layout(s: &Size, aspects: &[f64]) -> Option<Vec<Placement>> {
     Some(out)
 }
 
-const THUMB_SHARE: f64 = 0.15;
-const MIN_THUMB_ROWS: usize = 3;
-
-/// Thumbnails that don't fit get an empty box.
-pub fn compute_solo_layout(s: &Size, focus: f64, rest: &[f64]) -> Option<Vec<Placement>> {
-    let alone = compute_layout(s, &[focus])?;
-    if !rest.is_empty()
-        && let Some(l) = side_layout(s, focus, rest)
-    {
-        return Some(l);
-    }
-    let mut v = vec![alone[0]];
-    v.extend(rest.iter().map(|_| Placement::EMPTY));
-    Some(v)
-}
-
-fn thumb_rows(s: &Size) -> usize {
-    MIN_THUMB_ROWS.max((s.rows as f64 * THUMB_SHARE).round() as usize)
-}
-
-fn thumb_cols(s: &Size, inner: usize, ar: f64) -> usize {
-    1.max((inner as f64 * s.cell_height() * ar / s.cell_width()).round() as usize)
-}
-
-fn thumb(s: &Size, col: usize, row: usize, cols: usize, inner: usize) -> Placement {
-    Placement { frame: cell_box(s, col, row, cols + 2, inner + 2 + CAPTION_ROWS), rect: cell_box(s, col + 1, row + 1, cols, inner) }
-}
-
-fn side_layout(s: &Size, focus: f64, rest: &[f64]) -> Option<Vec<Placement>> {
-    let inner = thumb_rows(s);
-    let column = rest.iter().map(|&ar| thumb_cols(s, inner, ar)).max()? as i64 + 2;
-    let main_cols = sub(s.cols, 0) - column - GAP_COLS as i64;
-    if main_cols < (2 * MARGIN_COLS + 3) as i64 {
-        return None;
-    }
-    let ms = Size { cols: main_cols as usize, width: (main_cols as f64 * s.cell_width()) as usize, ..*s };
-    let main = compute_layout(&ms, &[focus])?;
-    let avail_rows = sub(s.rows, 3 + FOOTER_ROWS);
-    let tall = (inner + 2 + CAPTION_ROWS) as i64;
-    let gap = GAP_ROWS as i64;
-    let shown = (rest.len() as i64).min((avail_rows + gap) / (tall + gap));
-    if shown <= 0 {
-        return None;
-    }
-    let mut y = 2 + 0.max((avail_rows - (shown * (tall + gap) - gap)) / 2);
-    let right = s.cols as i64 - MARGIN_COLS as i64;
-    let mut out = vec![main[0]];
-    for (i, &ar) in rest.iter().enumerate() {
-        if i as i64 >= shown {
-            out.push(Placement::EMPTY);
-            continue;
-        }
-        let cols = thumb_cols(s, inner, ar) as i64;
-        let col = right - column + (column - cols - 2) / 2;
-        out.push(thumb(s, col as usize, y as usize, cols as usize, inner));
-        y += tall + gap;
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,7 +131,7 @@ mod tests {
 
     #[test]
     fn one_phone_is_centred_and_fits() {
-        let l = compute_layout(&S, &[0.46]).unwrap();
+        let l = compute_layout(&S, 2, &[0.46]).unwrap();
         let f = l[0].frame;
         assert!(f.col >= MARGIN_COLS && f.col + f.cols <= S.cols - MARGIN_COLS);
         assert!(f.row + f.rows <= S.rows - FOOTER_ROWS);
@@ -201,7 +141,7 @@ mod tests {
 
     #[test]
     fn two_phones_sit_side_by_side_in_a_wide_pane() {
-        let l = compute_layout(&S, &[0.46, 0.46]).unwrap();
+        let l = compute_layout(&S, 2, &[0.46, 0.46]).unwrap();
         assert_eq!(l[0].frame.row, l[1].frame.row);
         assert!(l[1].frame.col >= l[0].frame.col + l[0].frame.cols + GAP_COLS);
     }
@@ -209,16 +149,15 @@ mod tests {
     #[test]
     fn nothing_fits_a_tiny_pane() {
         let tiny = Size { cols: 10, rows: 6, width: 80, height: 96 };
-        assert!(compute_layout(&tiny, &[0.46]).is_none());
-        assert!(compute_layout(&S, &[]).is_none());
+        assert!(compute_layout(&tiny, 2, &[0.46]).is_none());
+        assert!(compute_layout(&S, 2, &[]).is_none());
     }
 
     #[test]
-    fn solo_layout_puts_thumbnails_at_the_right() {
-        let l = compute_solo_layout(&S, 0.46, &[0.46, 0.46]).unwrap();
-        assert_eq!(l.len(), 3);
-        assert!(l[1].frame.col > l[0].frame.col + l[0].frame.cols);
-        assert!(l[2].frame.row > l[1].frame.row);
+    fn rows_above_top_stay_free() {
+        let l = compute_layout(&S, 12, &[0.46]).unwrap();
+        assert!(l[0].frame.row >= 12);
+        assert!(l[0].frame.row + l[0].frame.rows <= S.rows - FOOTER_ROWS);
     }
 
     #[test]

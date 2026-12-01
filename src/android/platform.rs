@@ -26,7 +26,7 @@ pub async fn connect(cancel: &CancellationToken, d: &Device) -> Result<Emulator>
     let client = Client::new(e.port, &e.token).await?;
     let hw = client.wait_booted(cancel).await?;
     let warning =
-        avd::renders_on_cpu(&hw).then(|| "renders on the CPU and may stutter; restart it by hiding and showing it with ⌃O".to_string());
+        avd::renders_on_cpu(&hw).then(|| "renders on the CPU and may stutter; restart it by hiding and showing it with ctrl+o".to_string());
     Ok(Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning))
 }
 
@@ -73,10 +73,6 @@ impl Emulator {
         let tx = px.round().min(w - 1.0) as i32;
         let ty = py.round().min(h - 1.0) as i32;
         pb::TouchEvent { touches: vec![pb::Touch { x: tx, y: ty, identifier: 0, pressure: down as i32 }], display: 0 }
-    }
-
-    pub fn top(&self) -> usize {
-        self.turns.load(Ordering::Relaxed)
     }
 
     pub async fn rotate(&self) -> Result<()> {

@@ -1,4 +1,3 @@
-use super::theme::Rgb;
 use crate::device::Platform;
 use crate::terminal::kitty::Image;
 
@@ -181,84 +180,6 @@ pub fn blur(img: Image, r: usize) -> Image {
     Image { pix: pass(&across, w, h, w * n, n), ..img }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn rounded_outline(w: usize, h: usize, left: f64, top: f64, right: f64, bottom: f64, r: f64, stroke: f64, color: Rgb) -> Vec<u8> {
-    let mut img = vec![0u8; w * h * 4];
-    let cx = (left + right) / 2.0;
-    let cy = (top + bottom) / 2.0;
-    let hx = (right - left) / 2.0 - r;
-    let hy = (bottom - top) / 2.0 - r;
-    let reach = stroke / 2.0 + 1.0;
-    let mut plot = |x: usize, y: usize| {
-        let qx = (x as f64 + 0.5 - cx).abs() - hx;
-        let qy = (y as f64 + 0.5 - cy).abs() - hy;
-        let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
-        let a = (stroke / 2.0 + 0.5 - sd.abs()).clamp(0.0, 1.0);
-        if a > 0.0 {
-            let i = (y * w + x) * 4;
-            img[i] = color[0];
-            img[i + 1] = color[1];
-            img[i + 2] = color[2];
-            img[i + 3] = (a * 255.0) as u8;
-        }
-    };
-    let band = |lo: f64, hi: f64, n: usize| ((lo - reach).trunc().max(0.0) as usize, ((hi + reach).ceil().max(0.0) as usize).min(n));
-    for y in 0..h {
-        let fy = y as f64 + 0.5;
-        if fy < top + r + reach || fy > bottom - r - reach {
-            let (x0, x1) = band(left, right, w);
-            for x in x0..x1 {
-                plot(x, y);
-            }
-            continue;
-        }
-        for edge in [left, right] {
-            let (x0, x1) = band(edge, edge, w);
-            for x in x0..x1 {
-                plot(x, y);
-            }
-        }
-    }
-    img
-}
-
-/// Keeps the greater coverage where it crosses what is there.
-#[allow(clippy::too_many_arguments)]
-pub fn capsule(img: &mut [u8], w: usize, h: usize, ax: f64, ay: f64, bx: f64, by: f64, thick: f64, color: Rgb) {
-    let r = thick / 2.0;
-    let (dx, dy) = (bx - ax, by - ay);
-    let len2 = if dx * dx + dy * dy == 0.0 { 1.0 } else { dx * dx + dy * dy };
-    let x0 = (ax.min(bx) - r - 1.0).floor().max(0.0) as usize;
-    let x1 = ((ax.max(bx) + r + 1.0).ceil().max(0.0) as usize).min(w);
-    let y0 = (ay.min(by) - r - 1.0).floor().max(0.0) as usize;
-    let y1 = ((ay.max(by) + r + 1.0).ceil().max(0.0) as usize).min(h);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let px = x as f64 + 0.5 - ax;
-            let py = y as f64 + 0.5 - ay;
-            let t = ((px * dx + py * dy) / len2).clamp(0.0, 1.0);
-            let a = ((r + 0.5 - (px - t * dx).hypot(py - t * dy)).clamp(0.0, 1.0) * 255.0) as u8;
-            let i = (y * w + x) * 4;
-            if a <= img[i + 3] {
-                continue;
-            }
-            img[i] = color[0];
-            img[i + 1] = color[1];
-            img[i + 2] = color[2];
-            img[i + 3] = a;
-        }
-    }
-}
-
-pub fn rgb_of(params: &str) -> Rgb {
-    let p: Vec<&str> = params.split(';').collect();
-    if p.len() != 5 {
-        return [0, 0, 0];
-    }
-    let n = |s: &str| s.parse().unwrap_or(0);
-    [n(p[2]), n(p[3]), n(p[4])]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,12 +228,6 @@ mod tests {
     }
 
     #[test]
-    fn reads_sgr_colors() {
-        assert_eq!(rgb_of("38;2;10;132;255"), [10, 132, 255]);
-        assert_eq!(rgb_of("bad"), [0, 0, 0]);
-    }
-
-    #[test]
     fn thumbnail_averages_blocks() {
         let pix = [0u8, 0, 0, 0, 100, 100, 100, 200, 0, 0, 0, 0, 100, 100, 100, 200];
         let t = thumbnail(&pix, 2, 2, 32, 1);
@@ -332,12 +247,5 @@ mod tests {
         let c = in_canvas(&img, 4, 4, 1, 1);
         assert_eq!(&c.pix[0..4], &[0, 0, 0, 0]);
         assert_eq!(&c.pix[(4 + 1) * 4..(4 + 1) * 4 + 4], &[9, 9, 9, 9]);
-    }
-
-    #[test]
-    fn outline_draws_an_edge() {
-        let img = rounded_outline(20, 20, 2.0, 2.0, 18.0, 18.0, 4.0, 2.0, [255, 0, 0]);
-        assert!(img[(2 * 20 + 10) * 4 + 3] > 0);
-        assert_eq!(img[(10 * 20 + 10) * 4 + 3], 0);
     }
 }

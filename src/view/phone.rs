@@ -113,14 +113,11 @@ pub struct Phone {
     corners: (usize, Vec<u8>),
     stop_stream: Option<CancellationToken>,
     pub scale: f64,
-    pub fps: f64,
 
     pub placer: Placer,
     pub current: Option<ViewFrame>,
     pub frame: Rect,
     pub rect: Rect,
-    pub border: Placer,
-    pub border_key: String,
 
     pub touching: bool,
     pub last_move: Instant,
@@ -139,13 +136,10 @@ impl Phone {
             corners: (usize::MAX, Vec::new()),
             stop_stream: None,
             scale: 0.0,
-            fps: 0.0,
             placer: Placer::default(),
             current: None,
             frame: Rect::EMPTY,
             rect: Rect::EMPTY,
-            border: Placer::default(),
-            border_key: String::new(),
             touching: false,
             last_move: Instant::now(),
             input: None,
@@ -206,7 +200,6 @@ impl Phone {
 
     pub fn start_stream(&mut self, parent: &CancellationToken, fps: f64, ready: &Arc<AtomicBool>, tx: UnboundedSender<AppEvent>) {
         let Some(session) = self.session() else { return };
-        self.fps = fps;
         if let Some(s) = self.stop_stream.take() {
             s.cancel();
         }

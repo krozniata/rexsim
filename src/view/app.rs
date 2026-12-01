@@ -1,10 +1,9 @@
-use super::animate::animate;
-use super::chrome::draw_chrome;
-use super::layout::{Rect, compute_layout, compute_solo_layout};
+use super::chrome::{TOP_ROWS, Tab, active_tab, draw_chrome, tab_order};
+use super::layout::{Rect, compute_layout};
 use super::phone::{Action, Connection, Phone, State, ViewFrame};
+use super::picker::{Picker, mark_shut_down, picker_key, picker_paste, picker_rows, toggle_picker};
 use super::pointer::Pointer;
 use super::screenshot::send_screenshot;
-use super::sidebar::{Sidebar, mark_shut_down, panel_col, sidebar_key, toggle_sidebar};
 use super::theme::{DARK, LIGHT, Palette, color_of, luminance, sgr};
 use crate::device::{self, Device, label, resolve};
 use crate::error::{Error, Result};
@@ -44,7 +43,6 @@ pub enum AppEvent {
 
 const STATUS_TIME: Duration = Duration::from_millis(4000);
 const STREAM_FPS: f64 = 60.0;
-const THUMB_FPS: f64 = 10.0;
 const FETCH_TIMEOUT: Duration = Duration::from_millis(200);
 const THEME_TIMEOUT: Duration = Duration::from_millis(300);
 const THEME_RETRY: Duration = Duration::from_millis(50);
@@ -116,10 +114,13 @@ pub struct App {
     pub pal: &'static Palette,
     pub phones: Vec<Phone>,
     pub focus: Option<u64>,
+    /// Shows only the focused phone, as its tab does.
     pub solo: bool,
     added: u64,
     syncs: u32,
-    pub sidebar: Option<Sidebar>,
+    pub picker: Option<Picker>,
+    /// Columns each tab spans on the top row.
+    pub tab_hits: Vec<(usize, usize, Tab)>,
     ready: Arc<AtomicBool>,
     tick: Option<tokio::task::JoinHandle<()>>,
     serving: Option<show::Serving>,
@@ -149,7 +150,8 @@ impl App {
             solo: false,
             added: 0,
             syncs: 0,
-            sidebar: None,
+            picker: None,
+            tab_hits: Vec::new(),
             ready: Arc::new(AtomicBool::new(false)),
             tick: None,
             serving: None,
@@ -181,7 +183,7 @@ impl App {
         self.update_size();
         self.relayout();
         if self.phones.is_empty() {
-            toggle_sidebar(self, "").await;
+            toggle_picker(self, "").await;
         }
 
         let tx = self.tx.clone();
@@ -304,8 +306,8 @@ impl App {
         if self.phones.len() < 2 {
             self.solo = false;
         }
-        if self.sidebar.is_some() {
-            toggle_sidebar(self, "").await;
+        if self.picker.is_some() {
+            toggle_picker(self, "").await;
         } else {
             self.relayout();
         }
@@ -320,7 +322,6 @@ impl App {
             let id = self.added;
             let mut p = Phone::new(id, d);
             p.placer.base = (self.added * 2) as u32;
-            p.border.base = 1_000_000 + (self.added * 2) as u32;
             self.added += 1;
             p.connect(&self.abort, self.tx.clone());
             self.phones.push(p);
@@ -382,10 +383,10 @@ impl App {
     }
 
     async fn offer_devices(&mut self, stopped: &str) {
-        if self.sidebar.is_some() || self.phones.iter().any(|p| !matches!(p.state, State::Failed { .. })) {
+        if self.picker.is_some() || self.phones.iter().any(|p| !matches!(p.state, State::Failed { .. })) {
             return;
         }
-        toggle_sidebar(self, stopped).await;
+        toggle_picker(self, stopped).await;
     }
 
     fn update_size(&mut self) -> bool {
@@ -495,23 +496,12 @@ impl App {
         self.end_sync();
     }
 
-    /// In solo mode the focused phone comes first, then the rest in ⌃N order.
     pub fn visible(&self) -> Vec<usize> {
         let n = self.phones.len();
-        if !self.solo {
-            return (0..n).collect();
+        if self.solo && n > 0 {
+            return vec![self.focus_index()];
         }
-        let i = self.focus_index();
-        (i..n).chain(0..i).collect()
-    }
-
-    fn phone_area(&self) -> Size {
-        let mut s = self.size;
-        if self.sidebar.is_some() {
-            s.cols = panel_col(self);
-            s.width = (s.cols as f64 * self.size.cell_width()) as usize;
-        }
-        s
+        (0..n).collect()
     }
 
     pub fn layout(&mut self) {
@@ -524,8 +514,8 @@ impl App {
             return;
         }
         let aspects: Vec<f64> = shown.iter().map(|&i| self.phones[i].aspect()).collect();
-        let area = self.phone_area();
-        let placements = if self.solo { compute_solo_layout(&area, aspects[0], &aspects[1..]) } else { compute_layout(&area, &aspects) };
+        let top = TOP_ROWS + picker_rows(self);
+        let placements = compute_layout(&self.size, top, &aspects);
         for (k, pl) in placements.into_iter().flatten().enumerate() {
             let p = &mut self.phones[shown[k]];
             p.frame = pl.frame;
@@ -536,9 +526,6 @@ impl App {
     /// Images replace their predecessors; clearing the screen first would flash.
     pub fn relayout(&mut self) {
         self.begin_sync();
-        for p in self.phones.iter_mut() {
-            p.border_key.clear();
-        }
         for mut placer in self.gone.drain(..) {
             placer.delete(&mut self.t);
         }
@@ -549,15 +536,13 @@ impl App {
             let p = &mut self.phones[i];
             if p.rect.cols == 0 {
                 p.placer.delete(&mut self.t);
-                p.border.delete(&mut self.t);
                 p.pause_stream();
                 continue;
             }
             let s = p.want_scale(None);
-            let fps = if self.solo && Some(p.id) != self.focus { THUMB_FPS } else { STREAM_FPS };
-            if (s != p.scale || fps != p.fps) && p.session().is_some() {
+            if s != p.scale && p.session().is_some() {
                 p.scale = s;
-                self.stream(i, fps);
+                self.stream(i);
             }
             if let Some(c) = self.phones[i].current.clone() {
                 self.paint(i, c);
@@ -566,9 +551,9 @@ impl App {
         self.end_sync();
     }
 
-    fn stream(&mut self, i: usize, fps: f64) {
+    fn stream(&mut self, i: usize) {
         let tx = self.tx.clone();
-        self.phones[i].start_stream(&self.abort, fps, &self.ready, tx);
+        self.phones[i].start_stream(&self.abort, STREAM_FPS, &self.ready, tx);
     }
 
     /// Synchronized output (mode 2026). Nests, so a relayout lands as one update.
@@ -588,9 +573,14 @@ impl App {
     }
 
     pub fn flash(&mut self, text: &str) {
+        self.set_status(text);
+        draw_chrome(self);
+    }
+
+    /// For the next redraw, as when the layout is about to change.
+    fn set_status(&mut self, text: &str) {
         self.status = text.to_string();
         self.status_until = Some(Instant::now() + STATUS_TIME);
-        draw_chrome(self);
     }
 
     pub fn send(&self, id: u64, a: Action) {
@@ -614,8 +604,9 @@ impl App {
     async fn handle(&mut self, ev: InputEvent) {
         match ev {
             InputEvent::Key(k) => self.key(k).await,
+            InputEvent::Paste(text) if self.picker.is_some() => picker_paste(self, &text),
             InputEvent::Paste(text) => {
-                if self.sidebar.is_none()
+                if self.picker.is_none()
                     && let Some(id) = self.focus
                     && self.usable(id)
                 {
@@ -632,7 +623,7 @@ impl App {
     }
 
     async fn key(&mut self, k: Key) {
-        if self.sidebar.is_some() && sidebar_key(self, &k).await {
+        if self.picker.is_some() && picker_key(self, &k).await {
             return;
         }
         match k.name.as_str() {
@@ -640,9 +631,14 @@ impl App {
                 self.quit = true;
                 return;
             }
-            "ctrl+f" => self.toggle_solo().await,
-            "ctrl+n" => self.focus_next().await,
-            "ctrl+o" => toggle_sidebar(self, "").await,
+            "shift+tab" => self.next_tab().await,
+            "ctrl+o" => toggle_picker(self, "").await,
+            "ctrl+x" => {
+                if let Some(id) = self.focus {
+                    self.shut_down(id).await;
+                }
+                return;
+            }
             _ => {}
         }
         let Some(id) = self.focus else { return };
@@ -690,7 +686,6 @@ impl App {
     /// Takes a phone out of the pane; its image goes with the next redraw.
     fn take_phone(&mut self, id: u64) -> Option<Phone> {
         let mut p = self.phones.remove(self.index(id)?);
-        p.border.delete(&mut self.t);
         self.gone.push(std::mem::take(&mut p.placer));
         Some(p)
     }
@@ -712,7 +707,7 @@ impl App {
         }
         let device = p.device.clone();
         mark_shut_down(self, &device.id);
-        self.flash(&format!("Shutting down {}", device.name));
+        self.set_status(&format!("Shutting down {}", device.name));
         tokio::spawn(async move {
             p.close().await;
             device::shutdown(&p.device);
@@ -723,42 +718,72 @@ impl App {
         self.focus.and_then(|id| self.index(id)).unwrap_or(0)
     }
 
-    async fn toggle_solo(&mut self) {
-        if self.phones.len() < 2 {
+    /// Steps through the tabs in a loop, All first.
+    async fn next_tab(&mut self) {
+        let tabs = tab_order(self);
+        if tabs.len() < 2 {
             return;
         }
-        animate(self, |a| a.solo = !a.solo).await;
+        let at = active_tab(self).and_then(|t| tabs.iter().position(|&u| u == t)).unwrap_or(0);
+        let tab = tabs[(at + 1) % tabs.len()];
+        self.show_tab(tab).await;
     }
 
-    async fn focus_next(&mut self) {
-        let n = self.phones.len();
-        if n < 2 {
+    pub async fn show_tab(&mut self, tab: Tab) {
+        if Some(tab) == active_tab(self) {
             return;
         }
-        let id = self.phones[(self.focus_index() + 1) % n].id;
-        self.select(id).await;
+        match tab {
+            Tab::All => self.switch(|a| a.solo = false).await,
+            Tab::Phone(id) => {
+                self.switch(move |a| {
+                    a.solo = true;
+                    a.focus = Some(id);
+                })
+                .await
+            }
+            Tab::Add => toggle_picker(self, "").await,
+        }
     }
 
-    /// A thumbnail's frames are small, so it streams at its new size before it glides.
-    pub async fn select(&mut self, id: u64) {
-        if self.focus == Some(id) {
-            return;
+    /// Without a glide: phones that change size, or were hidden and paused, stream
+    /// at their new size before the redraw, so none shows a stretched frame.
+    async fn switch(&mut self, change: impl FnOnce(&mut App)) {
+        change(self);
+        self.layout();
+        let mut resized = Vec::new();
+        for i in 0..self.phones.len() {
+            let p = &self.phones[i];
+            if p.rect.cols == 0 || p.session().is_none() {
+                continue;
+            }
+            let s = p.want_scale(None);
+            if s != p.scale {
+                self.phones[i].scale = s;
+                self.stream(i);
+                resized.push(i);
+            }
         }
-        if !self.solo {
-            self.set_focus(id);
-            return;
-        }
-        let big = self.focus_phone().map(|p| p.rect.h).unwrap_or(0.0);
-        let Some(i) = self.index(id) else { return };
-        if self.phones[i].session().is_some() && big > 0.0 {
-            self.phones[i].scale = self.phones[i].want_scale(Some(big));
-            self.stream(i, STREAM_FPS);
+        for i in resized {
             self.phones[i].frame_due(FETCH_TIMEOUT).await;
             if let Some(f) = self.phones[i].take_latest() {
                 self.phones[i].current = Some(f);
             }
         }
-        animate(self, move |a| a.focus = Some(id)).await;
+        self.relayout();
+    }
+
+    /// Works on a phone that is still starting or has failed, too. The device list
+    /// opens once none is left.
+    async fn shut_down(&mut self, id: u64) {
+        let device = self.phone_mut(id).map(|p| p.device.id.clone());
+        self.switch(|a| a.remove_phone(id)).await;
+        if self.phones.is_empty()
+            && self.picker.is_none()
+            && let Some(d) = device
+        {
+            toggle_picker(self, &d).await;
+        }
     }
 
     pub fn set_focus(&mut self, id: u64) {

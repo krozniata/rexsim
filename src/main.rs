@@ -27,7 +27,7 @@ const USAGE: &str = "usage: rexsim [flags] | rexsim show [DEVICE...] | rexsim in
   --udid ID     a device to show, as for show; repeat it or separate
                 them with commas to show several. Without it, rexsim shows the booted ones, or
                 the device list when none is
-  --agent ID    the Rex block that ^S sends screenshots to; the Rex action sets it
+  --agent ID    the Rex block that ctrl+s sends screenshots to; the Rex action sets it
   -h, --help    prints this help
   -v, --version prints rexsim's version";
 
