@@ -5,7 +5,7 @@ use super::picker::{Picker, mark_shut_down, picker_key, picker_paste, picker_row
 use super::pointer::Pointer;
 use super::screenshot::send_screenshot;
 use super::theme::{DARK, LIGHT, Palette, color_of, luminance, sgr};
-use crate::device::{self, Device, label, resolve};
+use crate::device::{self, Device, Platform, label, resolve};
 use crate::error::{Error, Result};
 use crate::keys;
 use crate::show::{self, Reply};
@@ -654,7 +654,11 @@ impl App {
                     send_screenshot(self, &name, s).await;
                 }
             }
-            "ctrl+r" => self.send(id, Action::Rotate),
+            "ctrl+r" => {
+                if self.phone_mut(id).is_some_and(|p| p.device.platform != Platform::Vega) {
+                    self.send(id, Action::Rotate);
+                }
+            }
             "" => self.send(id, Action::Text(k.rune)),
             name => {
                 if let Some(code) = named_key(name) {

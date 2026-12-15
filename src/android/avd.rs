@@ -137,10 +137,10 @@ pub fn renders_on_cpu(hw: &HashMap<String, String>) -> bool {
     ["swiftshader", "lavapipe", "guest"].iter().any(|k| m.contains(k))
 }
 
-/// A crashed emulator leaves its file behind, so the process must be alive.
-fn running_all() -> Vec<Running> {
-    let dir = discovery_dir();
-    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+/// Live emulators' discovery files by pid. A crashed emulator leaves its file
+/// behind, so the process must be alive.
+pub fn discovered() -> Vec<(u32, HashMap<String, String>)> {
+    let Ok(rd) = std::fs::read_dir(discovery_dir()) else { return Vec::new() };
     let mut result = Vec::new();
     for e in rd.filter_map(|e| e.ok()) {
         let file = e.file_name().to_string_lossy().into_owned();
@@ -152,24 +152,34 @@ fn running_all() -> Vec<Running> {
         if !alive(pid) {
             continue;
         }
-        let Some(ini) = read_ini(&e.path()) else { continue };
-        let port = ini.get("grpc.port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
-        let id = ini.get("avd.id").filter(|s| !s.is_empty()).or_else(|| ini.get("avd.name")).cloned().unwrap_or_default();
-        if port == 0 || id.is_empty() {
-            continue;
+        if let Some(ini) = read_ini(&e.path()) {
+            result.push((pid, ini));
         }
-        let console: u32 = ini.get("port.serial").and_then(|p| p.parse().ok()).unwrap_or(0);
-        result.push(Running {
-            id,
-            port,
-            token: ini.get("grpc.token").cloned().unwrap_or_default(),
-            serial: if console > 0 { format!("emulator-{console}") } else { String::new() },
-        });
     }
     result
 }
 
-fn alive(pid: u32) -> bool {
+/// None until the emulator's gRPC is up.
+pub fn to_running(ini: &HashMap<String, String>) -> Option<Running> {
+    let port = ini.get("grpc.port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(0);
+    let id = ini.get("avd.id").filter(|s| !s.is_empty()).or_else(|| ini.get("avd.name")).cloned().unwrap_or_default();
+    if port == 0 || id.is_empty() {
+        return None;
+    }
+    let console: u32 = ini.get("port.serial").and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some(Running {
+        id,
+        port,
+        token: ini.get("grpc.token").cloned().unwrap_or_default(),
+        serial: if console > 0 { format!("emulator-{console}") } else { String::new() },
+    })
+}
+
+fn running_all() -> Vec<Running> {
+    discovered().iter().filter_map(|(_, ini)| to_running(ini)).collect()
+}
+
+pub fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
@@ -178,21 +188,29 @@ pub fn running(id: &str) -> Option<Running> {
 }
 
 /// Headless, since rexsim draws the screen, on the host GPU, since headless
-/// otherwise means a slow CPU renderer. It gets its own session so it outlives
-/// the pane; one abandoned before its gRPC is up is stopped, as nothing else
-/// could shut it down.
+/// otherwise means a slow CPU renderer.
 pub async fn boot(cancel: &CancellationToken, id: &str) -> Result<Running> {
     let bin = sdk_root().join("emulator/emulator");
     if !bin.exists() {
         return Err(Error::new(format!("no Android emulator at {}; set ANDROID_HOME to the SDK", bin.display())));
     }
-    let (log_path, log) = open_log(&format!("emulator-{id}.log"))?;
+    let args = ["-avd", id, "-no-window", "-gpu", "host", "-no-audio", "-no-boot-anim"];
+    launch(cancel, &bin, &args, &format!("emulator-{id}.log"), || running(id)).await
+}
+
+/// It gets its own session so it outlives the pane; one abandoned before its gRPC
+/// is up is stopped, as nothing else could shut it down.
+pub async fn launch(
+    cancel: &CancellationToken,
+    bin: &Path,
+    args: &[&str],
+    log_name: &str,
+    up: impl Fn() -> Option<Running>,
+) -> Result<Running> {
+    let (log_path, log) = open_log(log_name)?;
     let failed = Arc::new(AtomicBool::new(false));
-    let mut cmd = std::process::Command::new(&bin);
-    cmd.args(["-avd", id, "-no-window", "-gpu", "host", "-no-audio", "-no-boot-anim"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log));
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log));
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -216,7 +234,7 @@ pub async fn boot(cancel: &CancellationToken, id: &str) -> Result<Running> {
         Duration::from_millis(200),
         || Error::new(format!("the emulator did not start; see {}", log_path.display())),
         || async {
-            if let Some(r) = running(id) {
+            if let Some(r) = up() {
                 return Ok(Some(r));
             }
             if failed.load(Ordering::SeqCst) {

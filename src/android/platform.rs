@@ -1,10 +1,13 @@
 use super::avd;
 use super::emulator::{Client, pb};
 use crate::device::{Device, OnFrame, Screen, unturn};
-use crate::error::Result;
-use crate::keys::{KEY_LEFT_SHIFT, keys_for};
+use crate::error::{Error, Result};
+use crate::exec::run;
+use crate::keys::{KEY_ENTER, KEY_ESCAPE, KEY_LEFT_SHIFT, keys_for};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub async fn devices() -> Vec<Device> {
@@ -24,10 +27,34 @@ pub async fn connect(cancel: &CancellationToken, d: &Device) -> Result<Emulator>
         None => avd::boot(cancel, &d.id).await?,
     };
     let client = Client::new(e.port, &e.token).await?;
-    let hw = client.wait_booted(cancel).await?;
+    let hw = client.wait_booted(cancel, true).await?;
     let warning =
         avd::renders_on_cpu(&hw).then(|| "renders on the CPU and may stutter; restart it by hiding and showing it with ctrl+o".to_string());
     Ok(Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning))
+}
+
+/// A Vega TV. It takes its remote's back as a Linux key code, but home only
+/// from the remote itself. A keyboard's enter opens the on-screen keyboard as
+/// it goes down and then types into it as it comes up. Both go through inputd
+/// on the device instead.
+pub struct Tv {
+    pub vda: Option<PathBuf>,
+    pub serial: String,
+}
+
+impl Tv {
+    /// Bounded, since a vda waiting for its device would hold up all input.
+    async fn press(&self, key: &str) -> Result<()> {
+        let Some(vda) = &self.vda else { return Err(Error::new("no vda in the Vega SDK or on PATH")) };
+        let vda = vda.to_string_lossy();
+        let cmd = format!("inputd-cli button_press {key}");
+        let args = [vda.as_ref(), "-s", &self.serial, "shell", &cmd];
+        let press = run(&args, None);
+        let (code, out) = tokio::time::timeout(Duration::from_secs(5), press)
+            .await
+            .map_err(|_| Error::new(format!("vda did not reach {} in time", self.serial)))??;
+        if code == 0 { Ok(()) } else { Err(Error::new(out)) }
+    }
 }
 
 pub struct Emulator {
@@ -35,6 +62,7 @@ pub struct Emulator {
     pub os: String,
     pub screen: Screen,
     pub warning: Option<String>,
+    pub tv: Option<Tv>,
     scale: f64,
     turns: Arc<AtomicUsize>,
 }
@@ -46,6 +74,7 @@ impl Emulator {
             os,
             screen,
             warning,
+            tv: None,
             scale: screen.width / screen.width_points,
             turns: Arc::new(AtomicUsize::new(0)),
         }
@@ -80,6 +109,9 @@ impl Emulator {
     }
 
     pub async fn home(&self) -> Result<()> {
+        if let Some(tv) = &self.tv {
+            return tv.press("KEY_HOMEPAGE").await;
+        }
         self.client
             .send_key(vec![pb::KeyboardEvent {
                 event_type: pb::keyboard_event::KeyEventType::Keypress as i32,
@@ -90,11 +122,31 @@ impl Emulator {
     }
 
     pub async fn key(&self, code: u32, shift: bool) -> Result<()> {
+        if let Some(tv) = &self.tv {
+            match code {
+                KEY_ESCAPE => return self.client.send_key(vec![evdev(LINUX_KEY_BACK)]).await,
+                KEY_ENTER if tv.vda.is_some() => return tv.press("KEY_ENTER").await,
+                _ => {}
+            }
+        }
         self.client.send_key(key_events(code, shift)).await
     }
 
     /// Skips characters a US keyboard lacks, as on a simulator.
     pub async fn text(&self, s: &str) -> Result<()> {
+        if let Some(tv) = self.tv.as_ref().filter(|t| t.vda.is_some()) {
+            for (i, line) in s.split('\n').enumerate() {
+                if i > 0 {
+                    tv.press("KEY_ENTER").await?;
+                }
+                self.type_keys(line).await?;
+            }
+            return Ok(());
+        }
+        self.type_keys(s).await
+    }
+
+    async fn type_keys(&self, s: &str) -> Result<()> {
         let events: Vec<_> = keys_for(s).into_iter().flat_map(|k| key_events(k.code, k.shift)).collect();
         if events.is_empty() {
             return Ok(());
@@ -107,6 +159,18 @@ impl Emulator {
     }
 
     pub async fn close(&self) {}
+}
+
+const LINUX_KEY_BACK: u32 = 158;
+
+fn evdev(code: u32) -> pb::KeyboardEvent {
+    use pb::keyboard_event::{KeyCodeType, KeyEventType};
+    pb::KeyboardEvent {
+        code_type: KeyCodeType::Evdev as i32,
+        event_type: KeyEventType::Keypress as i32,
+        key_code: code as i32,
+        ..Default::default()
+    }
 }
 
 /// Full USB HID codes, page 7 included: the emulator drops bare usages.

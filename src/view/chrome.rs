@@ -316,8 +316,10 @@ fn footer_parts(a: &App) -> FooterParts {
     }
     hints.push((("ctrl+s", "screenshot"), 4));
     hints.push((("ctrl+b", "home"), 1));
-    hints.push((("ctrl+r", "rotate"), 3));
-    if p.device.platform == Platform::Android {
+    if p.device.platform != Platform::Vega {
+        hints.push((("ctrl+r", "rotate"), 3));
+    }
+    if p.device.platform != Platform::Ios {
         hints.push((("esc", "back"), 2));
     }
     hints.push((("ctrl+x", "shut down"), 5));

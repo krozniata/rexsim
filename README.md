@@ -1,7 +1,7 @@
 <h1 align="center">rexsim</h1>
 
 <p align="center">
-  <strong>iOS simulators and Android emulators in a <a href="https://www.superlogical.com/rex">Rex</a> pane, right next to your coding agent</strong>
+  <strong>iOS simulators, Android emulators and Vega Virtual Devices in a <a href="https://www.superlogical.com/rex">Rex</a> pane, right next to your coding agent</strong>
 </p>
 
 <p align="center">
@@ -16,14 +16,14 @@
 ## Features
 
 - 🤖 **Agent driven**: your agent opens the devices it tests on, right beside it
-- 📱 **One pane**: iPhones, iPads and Android phones side by side
+- 📱 **One pane**: iPhones, iPads, Android phones and Vega TVs side by side
 - 🕹️ **Full control**: tap, swipe, type and rotate, or send your agent a screenshot
 
 ## Requirements
 
 - Apple Silicon Mac
 - [Rex](https://www.superlogical.com/rex)
-- Xcode with a simulator, or Android Studio with an emulator
+- Xcode with a simulator, Android Studio with an emulator, or the Vega SDK with a Vega Virtual Device
 
 ## Install
 
