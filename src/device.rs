@@ -3,6 +3,7 @@ use crate::android::platform::Emulator;
 use crate::error::{Error, Result};
 use crate::ios;
 use crate::ios::platform::IosSession;
+use crate::vega;
 use bytes::Bytes;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -11,9 +12,10 @@ use tokio_util::sync::CancellationToken;
 pub enum Platform {
     Ios,
     Android,
+    Vega,
 }
 
-/// id is a UDID or AVD name; serial is a running emulator's adb serial.
+/// id is a UDID, AVD name or Vega instance; serial is a running emulator's adb serial.
 #[derive(Clone, Debug)]
 pub struct Device {
     pub id: String,
@@ -66,7 +68,7 @@ impl Orientation {
 pub type OnFrame = Arc<dyn Fn(Frame) + Send + Sync>;
 
 /// Methods take points on the screen as it shows upright. It lives behind an
-/// Arc, so the larger variant costs nothing.
+/// Arc, so the larger variant costs nothing. Vega devices are Android emulators.
 #[allow(clippy::large_enum_variant)]
 pub enum Session {
     Ios(IosSession),
@@ -197,6 +199,7 @@ pub async fn devices(cancel: &CancellationToken) -> Result<Vec<Device>> {
         Err(e) => failed = Some(e),
     }
     found.extend(android);
+    found.extend(vega::devices());
     match failed {
         Some(e) if found.is_empty() => Err(e),
         _ => Ok(found),
@@ -208,6 +211,7 @@ pub async fn connect(cancel: &CancellationToken, d: &Device, progress: &(dyn Fn(
     match d.platform {
         Platform::Ios => ios::platform::connect(cancel, d, progress).await.map(Session::Ios),
         Platform::Android => android::platform::connect(cancel, d).await.map(Session::Android),
+        Platform::Vega => vega::connect(cancel, d).await.map(Session::Android),
     }
 }
 
@@ -215,5 +219,6 @@ pub fn shutdown(d: &Device) {
     match d.platform {
         Platform::Ios => ios::simctl::shutdown(&d.id),
         Platform::Android => android::platform::shutdown(d),
+        Platform::Vega => vega::shutdown(d),
     }
 }

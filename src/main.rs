@@ -9,6 +9,7 @@ mod paths;
 mod show;
 mod terminal;
 mod upgrade;
+mod vega;
 mod view;
 
 use error::{Error, Result};
@@ -20,7 +21,7 @@ const VERSION: &str = match option_env!("REXSIM_VERSION") {
 };
 
 const USAGE: &str = "usage: rexsim [flags] | rexsim show [DEVICE...] | rexsim install | rexsim uninstall | rexsim upgrade
-  show DEVICE   shows simulators or emulators, by name, UDID, AVD name or adb serial, in this Rex session's
+  show DEVICE   shows simulators or emulators, by name, UDID, AVD name, Vega instance or adb serial, in this Rex session's
                 rexsim pane, opening one beside this pane if needed. Without a DEVICE, it shows
                 every booted one
   upgrade       replaces rexsim with the latest release, unless it is the latest already

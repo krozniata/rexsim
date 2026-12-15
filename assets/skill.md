@@ -1,6 +1,6 @@
 ---
 name: rexsim
-description: Shows iOS simulators and Android emulators live in a Rex pane beside yours. Use inside Rex (REX_SESSION is set) before running e2e tests, agent-device, Maestro, Detox, XCUITest, Espresso, or anything else that drives a simulator or emulator, and whenever the user asks to see or watch a device.
+description: Shows iOS simulators, Android emulators and Vega Virtual Devices live in a Rex pane beside yours. Use inside Rex (REX_SESSION is set) before running e2e tests, agent-device, Maestro, Detox, XCUITest, Espresso, or anything else that drives a simulator or emulator, and whenever the user asks to see or watch a device.
 ---
 
 <!-- Installed by "rexsim install". "rexsim uninstall" removes it. -->
@@ -18,6 +18,7 @@ watch:
 ```sh
 {{rexsim}} show                        # every booted simulator and emulator
 {{rexsim}} show "iPhone 17" Pixel_9    # by name, UDID, AVD name or adb serial; boots any that aren't running
+{{rexsim}} show "Vega TV"              # a Vega Virtual Device
 ```
 
 - It adds the devices to the session's rexsim pane, or opens one beside your
@@ -28,6 +29,9 @@ watch:
   booted, or run `show` again once the runner has booted them.
 - An unknown name fails with a message. `xcrun simctl list devices available`
   and `emulator -list-avds` list the names.
+- rexsim boots a Vega Virtual Device itself, with the gRPC it streams over.
+  One started by `vega virtual-device start` lacks it and can't be shown until
+  stopped; `vega` and `vda` still find the one rexsim boots.
 - Without `REX_SESSION` there is no Rex pane; skip it.
 
 ## While it runs

@@ -10,6 +10,7 @@ pub fn platform_name(p: Platform) -> &'static str {
     match p {
         Platform::Ios => "iOS",
         Platform::Android => "Android",
+        Platform::Vega => "Vega",
     }
 }
 

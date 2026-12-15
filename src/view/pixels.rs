@@ -2,10 +2,10 @@ use crate::device::Platform;
 use crate::terminal::kitty::Image;
 
 /// Rounded like the hardware: iPhones ~55pt on 402, iPads ~18 on 820. Android's
-/// UI assumes square corners, so it rounds just a little. Follows the short side.
+/// and Vega's UI assume square corners, so they round just a little. Follows the short side.
 pub fn corner_radius(width: usize, height: usize, platform: Platform) -> f64 {
     let short = width.min(height) as f64;
-    if platform == Platform::Android {
+    if platform != Platform::Ios {
         return 0.035 * short;
     }
     (if short / (width.max(height) as f64) < 0.6 { 0.137 } else { 0.022 }) * short

@@ -72,8 +72,10 @@ impl Client {
     }
 
     /// The service refuses calls briefly after its discovery file appears, so errors
-    /// are retried, except refusals, which won't change.
-    pub async fn wait_booted(&self, cancel: &CancellationToken) -> Result<HashMap<String, String>> {
+    /// are retried, except refusals, which won't change. Without `until_booted` it
+    /// returns once the service reports a screen size, for guests that never
+    /// report booting.
+    pub async fn wait_booted(&self, cancel: &CancellationToken, until_booted: bool) -> Result<HashMap<String, String>> {
         let last: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
         poll(
             cancel,
@@ -86,11 +88,12 @@ impl Client {
                     Ok(s) => {
                         *last.lock().unwrap() = None;
                         let s = s.into_inner();
-                        if s.booted {
-                            let entries = s.hardware_config.map(|l| l.entry).unwrap_or_default();
-                            return Ok(Some(entries.into_iter().map(|e| (e.key, e.value)).collect()));
-                        }
-                        Ok(None)
+                        let hw: HashMap<String, String> =
+                            s.hardware_config.map(|l| l.entry).unwrap_or_default().into_iter().map(|e| (e.key, e.value)).collect();
+                        let sized = ["hw.lcd.width", "hw.lcd.height"]
+                            .iter()
+                            .all(|k| hw.get(*k).and_then(|v| v.parse::<u32>().ok()).is_some_and(|n| n > 0));
+                        Ok((s.booted || (!until_booted && sized)).then_some(hw))
                     }
                     Err(status) => {
                         if matches!(status.code(), Code::Unauthenticated | Code::PermissionDenied | Code::Unimplemented) {
