@@ -32,6 +32,7 @@ pub enum AppEvent {
     Input(InputEvent),
     Ready,
     Failure { id: u64, err: Error },
+    Stopped(u64),
     Winch,
     Tick,
     Wheel,
@@ -209,6 +210,7 @@ impl App {
                         p.device.serial = Some(serial);
                     }
                 }
+                AppEvent::Stopped(id) => self.dismiss(id).await,
                 AppEvent::Ready => {
                     self.ready.store(false, Ordering::SeqCst);
                     for i in 0..self.phones.len() {
@@ -386,6 +388,10 @@ impl App {
         }
         if matches!(self.phones[i].state, State::Failed { .. }) {
             let device = self.phones[i].device.clone();
+            // One that rexsim failed to start keeps its phone, which shows why.
+            if device.booted {
+                self.phones[i].watch(&self.abort, self.tx.clone());
+            }
             self.offer_devices(&device).await;
         }
     }
@@ -396,7 +402,21 @@ impl App {
         let msg = format!("{}: {}", self.phones[i].device.name, err.0);
         self.flash(&msg);
         let device = self.phones[i].device.clone();
+        self.phones[i].watch(&self.abort, self.tx.clone());
         self.offer_devices(&device).await;
+    }
+
+    /// A device that was shut down elsewhere leaves the pane; one still running
+    /// keeps its phone, to reconnect.
+    async fn dismiss(&mut self, id: u64) {
+        let Some(mut p) = self.drop_phone(id) else { return };
+        let device = p.device.clone();
+        tokio::spawn(async move { p.close().await });
+        self.relayout();
+        self.flash(&format!("{} stopped", device.name));
+        if self.phones.is_empty() && self.picker.is_none() {
+            toggle_picker(self, Some(&device)).await;
+        }
     }
 
     async fn offer_devices(&mut self, stopped: &Device) {
@@ -717,17 +737,23 @@ impl App {
         self.add(vec![device])[0]
     }
 
-    pub fn remove_phone(&mut self, id: u64) {
-        let Some(i) = self.index(id) else { return };
-        let Some(mut p) = self.take_phone(id) else { return };
+    /// Hands focus to a neighbour.
+    fn drop_phone(&mut self, id: u64) -> Option<Phone> {
+        let i = self.index(id)?;
+        let p = self.take_phone(id)?;
         if self.focus == Some(id) {
             self.focus = self.phones.get(i.min(self.phones.len().saturating_sub(1))).map(|p| p.id);
         }
         if self.phones.len() < 2 {
             self.solo = false;
         }
+        mark_shut_down(self, &p.device);
+        Some(p)
+    }
+
+    pub fn remove_phone(&mut self, id: u64) {
+        let Some(mut p) = self.drop_phone(id) else { return };
         let device = p.device.clone();
-        mark_shut_down(self, &device);
         self.set_status(&format!("Shutting down {}", device.name));
         tokio::spawn(async move {
             p.close().await;

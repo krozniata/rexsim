@@ -32,7 +32,10 @@ pub async fn connect(cancel: &CancellationToken, d: &Device, found: &(dyn Fn(Str
         found(s);
     }
     let client = Client::new(e.port, &e.token).await?;
-    let hw = client.wait_booted(cancel, true).await?;
+    let hw = tokio::select! {
+        r = client.wait_booted(cancel, true) => r?,
+        _ = avd::gone(&e) => return Err(Error::new("the emulator stopped while it was starting")),
+    };
     let warning =
         avd::renders_on_cpu(&hw).then(|| "renders on the CPU and may stutter; restart it by hiding and showing it with ctrl+o".to_string());
     Ok(Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning))
