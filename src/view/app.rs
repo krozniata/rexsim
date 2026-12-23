@@ -14,12 +14,13 @@ use crate::terminal::input::{self, InputEvent, Key};
 use crate::terminal::kitty::{self, Placer};
 use crate::terminal::term::{Size, Terminal};
 use crate::upgrade::available_upgrade;
+use crate::watch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub struct Options {
@@ -40,6 +41,7 @@ pub enum AppEvent {
     Dialed(Connection),
     Error(String),
     Show { keys: Vec<String>, reply: oneshot::Sender<Reply> },
+    Listed(Vec<Device>),
     Upgrade(String),
     Quit,
 }
@@ -48,6 +50,8 @@ const STATUS_TIME: Duration = Duration::from_millis(4000);
 const STREAM_FPS: f64 = 60.0;
 const SPIN_STEP: Duration = Duration::from_millis(16);
 const FETCH_TIMEOUT: Duration = Duration::from_millis(200);
+/// One start or stop changes several files.
+const SETTLE_TIME: Duration = Duration::from_millis(300);
 const THEME_TIMEOUT: Duration = Duration::from_millis(300);
 const THEME_RETRY: Duration = Duration::from_millis(50);
 
@@ -118,6 +122,8 @@ pub struct App {
     pub pal: &'static Palette,
     pub phones: Vec<Phone>,
     pub focus: Option<u64>,
+    /// The devices that ran when last listed; one that isn't here has just started.
+    running: Vec<Device>,
     /// Shows only the focused phone, as its tab does.
     pub solo: bool,
     added: u64,
@@ -152,6 +158,7 @@ impl App {
             pal: &DARK,
             phones: Vec::new(),
             focus: None,
+            running: Vec::new(),
             solo: false,
             added: 0,
             syncs: 0,
@@ -191,6 +198,8 @@ impl App {
         if self.phones.is_empty() {
             toggle_picker(self, None).await;
         }
+
+        self.watch_devices();
 
         let tx = self.tx.clone();
         self.tick = Some(tokio::spawn(async move {
@@ -260,6 +269,7 @@ impl App {
                     let r = self.show(&keys).await;
                     let _ = reply.send(r);
                 }
+                AppEvent::Listed(devices) => self.pick_up(devices).await,
                 AppEvent::Upgrade(v) => self.upgrade = Some(v),
             }
         }
@@ -295,6 +305,7 @@ impl App {
 
     async fn first_devices(&mut self) -> Result<Vec<Device>> {
         let devices = device::devices(&self.abort).await?;
+        self.running = devices.iter().filter(|d| d.booted).cloned().collect();
         if !self.opts.ids.is_empty() {
             return resolve(&devices, &self.opts.ids);
         }
@@ -314,15 +325,7 @@ impl App {
             Ok(w) => w,
             Err(e) => return Reply::Err(e.0),
         };
-        // A restarted emulator can come back on another port.
-        let replaced = |p: &Device| wanted.iter().any(|d| d.is(p) || (d.id == p.id && !listed.iter().any(|l| l.is(p))));
-        let stale: Vec<u64> =
-            self.phones.iter().filter(|p| matches!(p.state, State::Failed { .. }) && replaced(&p.device)).map(|p| p.id).collect();
-        for id in stale {
-            self.forget(id);
-        }
-        let fresh: Vec<Device> = wanted.iter().filter(|d| !self.phones.iter().any(|p| p.device.is(d))).cloned().collect();
-        let added = self.add(fresh);
+        let added = self.add_missing(&listed, &wanted);
         if let Some(p) = self.phones.iter().find(|p| p.device.is(&wanted[0])) {
             self.focus = Some(p.id);
         }
@@ -336,6 +339,58 @@ impl App {
         }
         let names = wanted.iter().map(label).collect::<Vec<_>>().join(", ");
         Reply::Ok(if added.is_empty() { format!("already showing {names}") } else { format!("showing {names}") })
+    }
+
+    fn add_missing(&mut self, listed: &[Device], wanted: &[Device]) -> Vec<u64> {
+        // A restarted emulator can come back on another port.
+        let replaced = |p: &Device| wanted.iter().any(|d| d.is(p) || (d.id == p.id && !listed.iter().any(|l| l.is(p))));
+        let stale: Vec<u64> =
+            self.phones.iter().filter(|p| matches!(p.state, State::Failed { .. }) && replaced(&p.device)).map(|p| p.id).collect();
+        for id in stale {
+            self.forget(id);
+        }
+        let fresh = wanted.iter().filter(|d| !self.phones.iter().any(|p| p.device.is(d))).cloned().collect();
+        self.add(fresh)
+    }
+
+    /// Lists the devices after each change, away from the event loop.
+    fn watch_devices(&self) {
+        let changed = Arc::new(Notify::new());
+        let notify = changed.clone();
+        watch::spawn(move || notify.notify_one());
+        let (tx, abort) = (self.tx.clone(), self.abort.clone());
+        tokio::spawn(async move {
+            loop {
+                changed.notified().await;
+                tokio::time::sleep(SETTLE_TIME).await;
+                if let Ok(devices) = device::devices(&abort).await
+                    && tx.send(AppEvent::Listed(devices)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Shows the devices that have started, without taking focus.
+    async fn pick_up(&mut self, listed: Vec<Device>) {
+        let running: Vec<Device> = listed.iter().filter(|d| d.booted).cloned().collect();
+        let started: Vec<Device> = running.iter().filter(|d| !self.running.iter().any(|r| r.is(d))).cloned().collect();
+        // A failed simctl leaves out every simulator, which doesn't mean that they stopped.
+        let unlisted = !listed.iter().any(|d| d.platform == Platform::Ios);
+        let kept = self.running.drain(..).filter(|d| unlisted && d.platform == Platform::Ios);
+        self.running = running.into_iter().chain(kept.collect::<Vec<_>>()).collect();
+        let was_empty = self.phones.is_empty();
+        let added = self.add_missing(&listed, &started);
+        let Some(&first) = added.first() else { return };
+        if self.focus_phone().is_none() {
+            self.focus = Some(first);
+        }
+        if was_empty && self.picker.is_some() {
+            toggle_picker(self, None).await;
+        } else {
+            self.relayout();
+        }
     }
 
     /// Each phone gets fresh image ids, so a closed phone's images can't pass for a new one's.

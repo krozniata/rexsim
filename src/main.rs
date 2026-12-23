@@ -12,6 +12,7 @@ mod terminal;
 mod upgrade;
 mod vega;
 mod view;
+mod watch;
 
 use error::{Error, Result};
 
