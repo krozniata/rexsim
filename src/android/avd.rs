@@ -45,7 +45,7 @@ fn avd_home() -> PathBuf {
 }
 
 /// Each running emulator writes pid_<pid>.ini here with its gRPC port and token.
-fn discovery_dir() -> PathBuf {
+pub fn discovery_dir() -> PathBuf {
     home().join("Library/Caches/TemporaryItems/avd/running")
 }
 
