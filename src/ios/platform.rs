@@ -32,11 +32,9 @@ pub async fn connect(cancel: &CancellationToken, d: &Device, progress: &(dyn Fn(
             return Err(e);
         }
     };
-    let watching = CancellationToken::new();
     let desc = match client.describe(cancel).await {
         Ok(d) => d,
         Err(e) => {
-            watching.cancel();
             client.close().await;
             server.close().await;
             return Err(e);
@@ -44,6 +42,7 @@ pub async fn connect(cancel: &CancellationToken, d: &Device, progress: &(dyn Fn(
     };
     let screen = desc.screen;
     let turner = Arc::new(Turner::new(Hold::new(screen, d.name.contains("iPad"))));
+    let watching = CancellationToken::new();
     // The stream stays open, silent, after the simulator shuts down; the watch ends it.
     let gone = CancellationToken::new();
     {

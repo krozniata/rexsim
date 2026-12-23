@@ -23,38 +23,17 @@ pub fn corner_mask(r: usize) -> Vec<u8> {
     m
 }
 
-const PARALLEL_PIXELS: usize = 200_000;
-
 /// Transparent corners let the pane show through whatever its colour.
-/// Large frames convert in bands on up to four threads.
 pub fn to_rgba(pix: &[u8], width: usize, height: usize, stride: usize, mask: &[u8], r: usize, out: Option<Vec<u8>>) -> Vec<u8> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4);
     let mut dst = match out {
         Some(o) if o.len() == width * height * 4 => o,
         _ => vec![0u8; width * height * 4],
     };
-    let convert = |rows: std::ops::Range<usize>, band: &mut [u8]| {
-        for (y, d) in rows.zip(band.chunks_exact_mut(width * 4)) {
-            let s = &pix[y * stride..y * stride + width * 4];
-            for (px, o) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0.iter_mut()) {
-                o[0] = px[2];
-                o[1] = px[1];
-                o[2] = px[0];
-                o[3] = 255;
-            }
+    for (y, d) in dst.chunks_exact_mut(width * 4).enumerate() {
+        let s = &pix[y * stride..y * stride + width * 4];
+        for (px, o) in s.as_chunks::<4>().0.iter().zip(d.as_chunks_mut::<4>().0.iter_mut()) {
+            *o = [px[2], px[1], px[0], 255];
         }
-    };
-    if width * height >= PARALLEL_PIXELS && threads > 1 && height >= threads {
-        let per = height.div_ceil(threads);
-        std::thread::scope(|sc| {
-            for (i, band) in dst.chunks_mut(per * width * 4).enumerate() {
-                let rows = i * per..(i * per + per).min(height);
-                let convert = &convert;
-                sc.spawn(move || convert(rows, band));
-            }
-        });
-    } else {
-        convert(0..height, &mut dst);
     }
     clear_corners(&mut dst, width, height, mask, r);
     dst

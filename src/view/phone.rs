@@ -112,7 +112,8 @@ pub struct Phone {
     turned: Option<Vec<u8>>,
     corners: (usize, Vec<u8>),
     stop_stream: Option<CancellationToken>,
-    stop_watch: Option<CancellationToken>,
+    /// Listings in a row without its device, once it has failed.
+    pub misses: u8,
     pub scale: f64,
 
     pub placer: Placer,
@@ -136,7 +137,7 @@ impl Phone {
             turned: None,
             corners: (usize::MAX, Vec::new()),
             stop_stream: None,
-            stop_watch: None,
+            misses: 0,
             scale: 0.0,
             placer: Placer::default(),
             current: None,
@@ -190,25 +191,13 @@ impl Phone {
         self.state = State::Failed { reason, session };
     }
 
-    /// Reports when a failed phone's device is gone.
-    pub fn watch(&mut self, parent: &CancellationToken, tx: UnboundedSender<AppEvent>) {
-        let cancel = parent.child_token();
-        if let Some(old) = self.stop_watch.replace(cancel.clone()) {
-            old.cancel();
-        }
-        let (id, device) = (self.id, self.device.clone());
-        tokio::spawn(async move {
-            if device::stops(&cancel, &device).await {
-                let _ = tx.send(AppEvent::Stopped(id));
-            }
-        });
+    /// Whether its stream ended while the device may still run.
+    pub fn lost(&self) -> bool {
+        matches!(self.state, State::Failed { .. }) && self.device.booted
     }
 
     pub async fn close(&mut self) {
         self.slot.m.lock().unwrap().latest = None;
-        if let Some(w) = self.stop_watch.take() {
-            w.cancel();
-        }
         if let Some(s) = self.stop_stream.take() {
             s.cancel();
         }
