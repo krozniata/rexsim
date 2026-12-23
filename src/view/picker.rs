@@ -32,7 +32,7 @@ impl Picker {
     fn mark_stopped(&mut self, stopped: &Device) {
         let same = |d: &Device| d.platform == stopped.platform && d.id == stopped.id;
         if self.devices.iter().filter(|d| same(d)).count() < 2 {
-            self.devices.iter_mut().filter(|d| same(d)).for_each(Device::stopped);
+            self.devices.iter_mut().filter(|d| d.is(stopped)).for_each(Device::stopped);
             return;
         }
         let Some(gone) = self.devices.iter().position(|d| same(d) && d.serial.is_some() && d.serial == stopped.serial) else { return };
@@ -111,7 +111,7 @@ async fn toggle_device(a: &mut App) {
     let old = shown.map(|i| a.phones[i].id);
     animate(a, move |a| {
         let id = match old {
-            Some(id) => a.restart(id),
+            Some(id) => a.restart(id, d),
             None => a.add(vec![d])[0],
         };
         a.focus = Some(id);
@@ -281,6 +281,8 @@ mod tests {
         let mut p = Picker { devices: vec![copy(5554), copy(5556)], query: String::new(), sel: 1, offset: 0 };
         p.mark_stopped(&copy(5554));
         assert_eq!((p.devices.len(), p.sel, p.devices[0].name.as_str()), (1, 0, "Pixel (5556)"));
+        p.mark_stopped(&copy(5554));
+        assert!(p.devices[0].booted);
         p.mark_stopped(&copy(5556));
         let d = &p.devices[0];
         assert_eq!((d.name.as_str(), d.booted, d.serial.as_deref()), ("Pixel", false, None));

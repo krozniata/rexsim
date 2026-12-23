@@ -367,9 +367,17 @@ impl App {
                     }
                 });
                 self.phones[i].input = Some(itx);
+                self.phones[i].device.booted = true;
                 self.phones[i].state = State::Ready { session };
             }
-            Err(e) => self.phones[i].state = State::Failed { reason: e.0, session: None },
+            Err(e) => {
+                let p = &mut self.phones[i];
+                // The AVD may come up on another port next time.
+                if !p.device.booted {
+                    p.device.stopped();
+                }
+                p.state = State::Failed { reason: e.0, session: None };
+            }
         }
         self.relayout();
         if let Some(w) = warning {
@@ -703,8 +711,8 @@ impl App {
         Some(p)
     }
 
-    pub fn restart(&mut self, id: u64) -> u64 {
-        let device = self.phones[self.index(id).unwrap()].device.clone();
+    /// With the device as listed now, since it may have stopped or moved to another port.
+    pub fn restart(&mut self, id: u64, device: Device) -> u64 {
         self.forget(id);
         self.add(vec![device])[0]
     }
