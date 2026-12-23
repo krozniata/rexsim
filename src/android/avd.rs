@@ -1,5 +1,5 @@
 use super::emulator::Client;
-use crate::device::{Device, Platform, Screen, compare_devices};
+use crate::device::{Device, Platform, Screen, compare_devices, copy_suffix};
 use crate::error::{Error, Result};
 use crate::exec::{open_log, poll};
 use crate::paths::home;
@@ -18,6 +18,12 @@ pub struct Running {
     pub port: u16,
     pub token: String,
     pub serial: String,
+}
+
+impl Running {
+    pub fn adb_serial(&self) -> Option<String> {
+        Some(self.serial.clone()).filter(|s| !s.is_empty())
+    }
 }
 
 pub fn sdk_root() -> PathBuf {
@@ -66,7 +72,7 @@ pub fn devices() -> Vec<Device> {
     let mut files: Vec<String> =
         rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|f| f.ends_with(".ini")).collect();
     files.sort();
-    let serials: HashMap<String, String> = running_all().into_iter().map(|r| (r.id, r.serial)).collect();
+    let running = running_all();
     let mut found: Vec<(Device, i64)> = Vec::new();
     for file in files {
         let id = file[..file.len() - 4].to_string();
@@ -78,21 +84,28 @@ pub fn devices() -> Vec<Device> {
             n => n,
         };
         let name = config.get("avd.ini.displayname").filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| id.replace('_', " "));
-        let serial = serials.get(&id).filter(|s| !s.is_empty()).cloned();
-        found.push((
-            Device {
-                id: id.clone(),
-                name,
-                runtime: runtime_name(api),
-                booted: serials.contains_key(&id),
-                platform: Platform::Android,
-                serial,
-            },
-            api,
-        ));
+        found.extend(entries(&id, &name, &runtime_name(api), &running).into_iter().map(|d| (d, api)));
     }
     found.sort_by(|a, b| compare_devices(&a.0, &b.0, b.1 - a.1));
     found.into_iter().map(|f| f.0).collect()
+}
+
+/// One per running copy, or one for an AVD that isn't running.
+fn entries(id: &str, name: &str, runtime: &str, running: &[Running]) -> Vec<Device> {
+    let device = |name: String, booted: bool, serial: Option<String>| Device {
+        id: id.to_string(),
+        name,
+        runtime: runtime.to_string(),
+        booted,
+        platform: Platform::Android,
+        serial,
+    };
+    let copies: Vec<&Running> = running.iter().filter(|r| r.id == id).collect();
+    match copies.as_slice() {
+        [] => vec![device(name.to_string(), false, None)],
+        [r] => vec![device(name.to_string(), true, r.adb_serial())],
+        _ => copies.iter().map(|r| device(format!("{name}{}", copy_suffix(&r.serial)), true, r.adb_serial())).collect(),
+    }
 }
 
 /// android-36 or system-images/android-36/… -> 36; 0 for previews and add-ons.
@@ -183,8 +196,17 @@ pub fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-pub fn running(id: &str) -> Option<Running> {
-    running_all().into_iter().find(|r| r.id == id)
+pub fn running(d: &Device) -> Option<Running> {
+    pick(running_all(), &d.id, d.serial.as_deref())
+}
+
+/// Without a serial, only an AVD's sole copy is certain to be the one meant.
+fn pick(running: Vec<Running>, id: &str, serial: Option<&str>) -> Option<Running> {
+    let mut copies = running.into_iter().filter(|r| r.id == id);
+    match serial {
+        Some(s) => copies.find(|r| r.serial == s),
+        None => copies.next().filter(|_| copies.next().is_none()),
+    }
 }
 
 /// Headless, since rexsim draws the screen, on the host GPU, since headless
@@ -195,7 +217,9 @@ pub async fn boot(cancel: &CancellationToken, id: &str) -> Result<Running> {
         return Err(Error::new(format!("no Android emulator at {}; set ANDROID_HOME to the SDK", bin.display())));
     }
     let args = ["-avd", id, "-no-window", "-gpu", "host", "-no-audio", "-no-boot-anim"];
-    launch(cancel, &bin, &args, &format!("emulator-{id}.log"), || running(id)).await
+    let before: Vec<u16> = running_all().iter().map(|r| r.port).collect();
+    let up = || running_all().into_iter().find(|r| r.id == id && !before.contains(&r.port));
+    launch(cancel, &bin, &args, &format!("emulator-{id}.log"), up).await
 }
 
 /// It gets its own session so it outlives the pane; one abandoned before its gRPC
@@ -251,8 +275,8 @@ pub async fn launch(
     res
 }
 
-pub async fn shutdown(id: &str) -> Result<()> {
-    let Some(r) = running(id) else { return Ok(()) };
+pub async fn shutdown(d: &Device) -> Result<()> {
+    let Some(r) = running(d) else { return Ok(()) };
     let c = Client::new(r.port, &r.token).await?;
     c.set_vm_state_shutdown().await
 }
@@ -279,6 +303,33 @@ mod tests {
         assert_eq!(runtime_name(32), "Android 12L");
         assert_eq!(runtime_name(99), "Android API 99");
         assert_eq!(runtime_name(0), "Android");
+    }
+
+    fn copy(id: &str, console: u16) -> Running {
+        Running { id: id.into(), port: console + 3000, token: String::new(), serial: format!("emulator-{console}") }
+    }
+
+    #[test]
+    fn lists_every_running_copy_of_an_avd() {
+        let running = [copy("Pixel", 5554), copy("Pixel", 5556), copy("Tablet", 5558)];
+        let shown =
+            |id: &str| entries(id, id, "Android 16", &running).into_iter().map(|d| (d.name, d.booted, d.serial)).collect::<Vec<_>>();
+        assert_eq!(
+            shown("Pixel"),
+            [("Pixel (5554)".into(), true, Some("emulator-5554".into())), ("Pixel (5556)".into(), true, Some("emulator-5556".into()))]
+        );
+        assert_eq!(shown("Tablet"), [("Tablet".into(), true, Some("emulator-5558".into()))]);
+        assert_eq!(shown("TV"), [("TV".into(), false, None)]);
+    }
+
+    #[test]
+    fn picks_a_copy_only_when_certain() {
+        let two = || vec![copy("Pixel", 5554), copy("Pixel", 5556)];
+        let port = |r: Option<Running>| r.map(|r| r.port);
+        assert_eq!(port(pick(two(), "Pixel", Some("emulator-5556"))), Some(8556));
+        assert_eq!(port(pick(two(), "Pixel", Some("emulator-5560"))), None);
+        assert_eq!(port(pick(two(), "Pixel", None)), None);
+        assert_eq!(port(pick(vec![copy("Pixel", 5554)], "Pixel", None)), Some(8554));
     }
 
     #[test]

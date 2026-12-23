@@ -2,6 +2,7 @@ use super::app::App;
 use crate::device::Session;
 use crate::exec::ok;
 use crate::paths::random_hex;
+use crate::rex;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::sync::Arc;
@@ -52,7 +53,7 @@ fn hms() -> String {
 }
 
 async fn rex_send(block: &str, text: &str) -> bool {
-    let session = std::env::var("REX_SESSION").unwrap_or_default();
+    let session = rex::session().await;
     ok(&["rex", "send", "-s", &session, "-b", block, text], None).await
 }
 
