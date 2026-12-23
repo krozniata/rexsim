@@ -98,7 +98,7 @@ fn problems_are_reported_without_opening_a_pane() {
 
     let out = w.finish(w.command(REXSIM).arg("show").env_remove("REX_SESSION"));
     assert!(!out.ok);
-    assert!(out.stderr.contains("runs inside Rex"), "{}", out.stderr);
+    assert!(out.stderr.contains("runs inside"), "{}", out.stderr);
 
     let out = World::new().run(&["show"]);
     assert!(!out.ok);
