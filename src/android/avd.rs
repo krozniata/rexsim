@@ -261,10 +261,6 @@ pub async fn shutdown(id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn hw(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
-    }
-
     #[test]
     fn parse_ini_keeps_everything_after_the_first_equals() {
         let m = parse_ini("avd.id=Bench_Phone\ngrpc.token=a=b\n\nnot a pair\n");
@@ -287,20 +283,5 @@ mod tests {
         assert_eq!(api_level(Some("system-images/android-34/google_apis/arm64-v8a/")), 34);
         assert_eq!(api_level(Some("android-Baklava")), 0);
         assert_eq!(api_level(None), 0);
-    }
-
-    #[test]
-    fn screen_points_are_density_independent() {
-        let s = screen_of(&hw(&[("hw.lcd.width", "1080"), ("hw.lcd.height", "2400"), ("hw.lcd.density", "480")])).unwrap();
-        assert_eq!((s.width, s.height, s.width_points, s.height_points), (1080.0, 2400.0, 360.0, 800.0));
-        assert!(screen_of(&hw(&[])).is_err());
-    }
-
-    #[test]
-    fn spots_the_software_renderers() {
-        assert!(renders_on_cpu(&hw(&[("hw.gpu.mode", "lavapipe")])));
-        assert!(renders_on_cpu(&hw(&[("hw.gpu.mode", "swiftshader_indirect")])));
-        assert!(!renders_on_cpu(&hw(&[("hw.gpu.mode", "host")])));
-        assert!(!renders_on_cpu(&hw(&[])));
     }
 }

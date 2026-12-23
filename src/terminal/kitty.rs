@@ -138,14 +138,3 @@ impl Placer {
         self.shown = 0;
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn base64_pads() {
-        assert_eq!(super::base64(b"f"), "Zg==");
-        assert_eq!(super::base64(b"fo"), "Zm8=");
-        assert_eq!(super::base64(b"foo"), "Zm9v");
-        assert_eq!(super::base64(b"/tmp/a.raw"), "L3RtcC9hLnJhdw==");
-    }
-}

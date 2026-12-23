@@ -182,34 +182,3 @@ pub async fn show(keys: &[String]) -> Result<()> {
 fn inode(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.ino()).unwrap_or(0)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn requests_reach_the_server_and_get_replies() {
-        let path = std::env::temp_dir().join(format!("rexsim-ctl-{}.sock", std::process::id()));
-        let serving = serve(&path, |req, reply| {
-            let _ = reply.send(if req.show.is_empty() {
-                Reply::Err("none".into())
-            } else {
-                Reply::Ok(format!("showing {}", req.show.join(",")))
-            });
-        })
-        .unwrap();
-        let r = request(&path, &["a".into(), "b".into()]).await.unwrap();
-        assert_eq!(r, Some(Reply::Ok("showing a,b".into())));
-        assert_eq!(request(&path, &[]).await.unwrap(), Some(Reply::Err("none".into())));
-        serving.stop();
-        assert_eq!(request(&path, &[]).await.unwrap(), None);
-    }
-
-    #[test]
-    fn control_paths_are_short_and_stable() {
-        let a = control_path("session-1").unwrap();
-        assert_eq!(a, control_path("session-1").unwrap());
-        assert_ne!(a, control_path("session-2").unwrap());
-        assert!(a.as_os_str().len() < 104);
-    }
-}

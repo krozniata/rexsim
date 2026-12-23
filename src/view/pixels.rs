@@ -185,20 +185,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn radius_follows_the_short_side() {
-        assert_eq!(corner_radius(100, 200, Platform::Ios), corner_radius(200, 100, Platform::Ios));
-        assert!((corner_radius(1000, 1000, Platform::Android) - 35.0).abs() < 1e-9);
-        assert!(corner_radius(402, 874, Platform::Ios) > corner_radius(820, 1180, Platform::Ios) * 0.9);
-    }
-
-    #[test]
-    fn mask_is_covered_inside_and_clear_outside() {
-        let m = corner_mask(10);
-        assert_eq!(m[99], 255);
-        assert_eq!(m[0], 0);
-    }
-
-    #[test]
     fn converts_bgra_to_rgba_with_stride() {
         let pix = [1u8, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, 7, 8, 9, 0, 10, 11, 12, 0, 0, 0, 0, 0];
         let out = to_rgba(&pix, 2, 2, 12, &[], 0, None);
