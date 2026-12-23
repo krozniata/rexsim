@@ -28,6 +28,22 @@ impl Picker {
         self.found().into_iter().map(|i| &self.devices[i]).collect()
     }
 
+    /// One of several copies of an AVD goes, since only the AVD can be started again.
+    fn mark_stopped(&mut self, stopped: &Device) {
+        let same = |d: &Device| d.platform == stopped.platform && d.id == stopped.id;
+        if self.devices.iter().filter(|d| same(d)).count() < 2 {
+            self.devices.iter_mut().filter(|d| same(d)).for_each(Device::stopped);
+            return;
+        }
+        let Some(gone) = self.devices.iter().position(|d| same(d) && d.serial.is_some() && d.serial == stopped.serial) else { return };
+        if let Some(at) = self.found().iter().position(|&i| i == gone)
+            && at < self.sel
+        {
+            self.sel -= 1;
+        }
+        self.devices.remove(gone);
+    }
+
     fn found(&self) -> Vec<usize> {
         let q = self.query.to_lowercase();
         (0..self.devices.len())
@@ -106,9 +122,7 @@ async fn toggle_device(a: &mut App) {
 
 pub fn mark_shut_down(a: &mut App, stopped: &Device) {
     if let Some(p) = a.picker.as_mut() {
-        for d in p.devices.iter_mut().filter(|d| d.is(stopped)) {
-            d.booted = false;
-        }
+        p.mark_stopped(stopped);
     }
 }
 
@@ -247,4 +261,28 @@ fn fit(s: &str, n: usize) -> String {
     let s = clip(s, n);
     let pad = n - width(&s);
     s + &" ".repeat(pad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Platform;
+
+    #[test]
+    fn a_stopped_copy_leaves_the_list_and_the_last_becomes_the_avd() {
+        let copy = |port: u16| Device {
+            id: "Pixel".into(),
+            name: format!("Pixel ({port})"),
+            runtime: String::new(),
+            booted: true,
+            platform: Platform::Android,
+            serial: Some(format!("emulator-{port}")),
+        };
+        let mut p = Picker { devices: vec![copy(5554), copy(5556)], query: String::new(), sel: 1, offset: 0 };
+        p.mark_stopped(&copy(5554));
+        assert_eq!((p.devices.len(), p.sel, p.devices[0].name.as_str()), (1, 0, "Pixel (5556)"));
+        p.mark_stopped(&copy(5556));
+        let d = &p.devices[0];
+        assert_eq!((d.name.as_str(), d.booted, d.serial.as_deref()), ("Pixel", false, None));
+    }
 }

@@ -21,19 +21,21 @@ pub fn shutdown(d: &Device) {
     });
 }
 
-pub async fn connect(cancel: &CancellationToken, d: &Device) -> Result<Emulator> {
+/// found gets the serial before Android has booted, so the emulator can be told
+/// from other copies of its AVD meanwhile.
+pub async fn connect(cancel: &CancellationToken, d: &Device, found: &(dyn Fn(String) + Send + Sync)) -> Result<Emulator> {
     let e = match avd::running(d) {
         Some(e) => e,
         None => avd::boot(cancel, &d.id).await?,
     };
-    let serial = e.adb_serial();
+    if let Some(s) = e.adb_serial() {
+        found(s);
+    }
     let client = Client::new(e.port, &e.token).await?;
     let hw = client.wait_booted(cancel, true).await?;
     let warning =
         avd::renders_on_cpu(&hw).then(|| "renders on the CPU and may stutter; restart it by hiding and showing it with ctrl+o".to_string());
-    let mut emulator = Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning);
-    emulator.serial = serial;
-    Ok(emulator)
+    Ok(Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning))
 }
 
 /// A Vega TV. It takes its remote's back as a Linux key code, but home only
@@ -66,7 +68,6 @@ pub struct Emulator {
     pub screen: Screen,
     pub warning: Option<String>,
     pub tv: Option<Tv>,
-    pub serial: Option<String>,
     scale: f64,
     turns: Arc<AtomicUsize>,
 }
@@ -79,7 +80,6 @@ impl Emulator {
             screen,
             warning,
             tv: None,
-            serial: None,
             scale: screen.width / screen.width_points,
             turns: Arc::new(AtomicUsize::new(0)),
         }

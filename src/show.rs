@@ -1,7 +1,7 @@
 //! `rexsim show`, and the socket through which it reaches the rexsim already
 //! open in a Rex session.
 
-use crate::device::{Device, devices, label, resolve};
+use crate::device::{devices, label, resolve};
 use crate::error::{Error, Result};
 use crate::exec::run;
 use crate::paths::socket_dir;
@@ -156,7 +156,7 @@ pub async fn show(keys: &[String]) -> Result<()> {
 
     let block = std::env::var("REX_BLOCK").unwrap_or_default();
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-    let ids = chosen.iter().map(Device::key).collect::<Vec<_>>().join(",");
+    let ids = chosen.iter().map(|d| d.key(&all)).collect::<Vec<_>>().join(",");
     let mut cmd: Vec<&str> = vec!["rex", "split", "-s", &session];
     if !block.is_empty() {
         cmd.extend(["-b", &block]);

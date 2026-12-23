@@ -35,6 +35,7 @@ pub enum AppEvent {
     Winch,
     Tick,
     Wheel,
+    Found { id: u64, serial: String },
     Dialed(Connection),
     Error(String),
     Show { keys: Vec<String>, reply: oneshot::Sender<Reply> },
@@ -203,6 +204,11 @@ impl App {
             match ev {
                 AppEvent::Quit => return Ok(()),
                 AppEvent::Failure { id, err } => self.stream_failed(id, err).await,
+                AppEvent::Found { id, serial } => {
+                    if let Some(p) = self.phone_mut(id) {
+                        p.device.serial = Some(serial);
+                    }
+                }
                 AppEvent::Ready => {
                     self.ready.store(false, Ordering::SeqCst);
                     for i in 0..self.phones.len() {
@@ -360,9 +366,6 @@ impl App {
                         }
                     }
                 });
-                if let Some(serial) = session.serial() {
-                    self.phones[i].device.serial = Some(serial.to_string());
-                }
                 self.phones[i].input = Some(itx);
                 self.phones[i].state = State::Ready { session };
             }

@@ -38,11 +38,24 @@ impl Device {
             }
     }
 
-    /// What `find` resolves back to this device alone.
-    pub fn key(&self) -> &str {
+    /// What `find` resolves back to this device alone. The AVD name serves for a sole
+    /// copy, as it outlives a restart on another port.
+    pub fn key(&self, all: &[Device]) -> &str {
+        let copies = all.iter().filter(|d| d.platform == self.platform && d.id == self.id).count();
         match &self.serial {
-            Some(s) if self.platform == Platform::Android => s,
+            Some(s) if self.platform == Platform::Android && copies > 1 => s,
             _ => &self.id,
+        }
+    }
+
+    /// Its name and serial from before it stopped no longer apply.
+    pub fn stopped(&mut self) {
+        self.booted = false;
+        if self.platform == Platform::Android
+            && let Some(serial) = self.serial.take()
+            && let Some(name) = self.name.strip_suffix(&copy_suffix(&serial))
+        {
+            self.name = name.to_string();
         }
     }
 
@@ -126,12 +139,6 @@ impl Session {
         match self {
             Session::Ios(_) => Some(crate::ios::platform::MAX_PIXELS),
             Session::Android(_) => None,
-        }
-    }
-    pub fn serial(&self) -> Option<&str> {
-        match self {
-            Session::Ios(_) => None,
-            Session::Android(e) => e.serial.as_deref(),
         }
     }
     pub fn warning(&self) -> Option<&str> {
@@ -249,11 +256,17 @@ pub async fn devices(cancel: &CancellationToken) -> Result<Vec<Device>> {
     }
 }
 
-/// progress reports a slow first step, such as a download.
-pub async fn connect(cancel: &CancellationToken, d: &Device, progress: &(dyn Fn(String) + Send + Sync)) -> Result<Session> {
+/// progress reports a slow first step, such as a download; found gets an emulator's
+/// adb serial.
+pub async fn connect(
+    cancel: &CancellationToken,
+    d: &Device,
+    progress: &(dyn Fn(String) + Send + Sync),
+    found: &(dyn Fn(String) + Send + Sync),
+) -> Result<Session> {
     match d.platform {
         Platform::Ios => ios::platform::connect(cancel, d, progress).await.map(Session::Ios),
-        Platform::Android => android::platform::connect(cancel, d).await.map(Session::Android),
+        Platform::Android => android::platform::connect(cancel, d, found).await.map(Session::Android),
         Platform::Vega => vega::connect(cancel, d).await.map(Session::Android),
     }
 }
@@ -291,7 +304,7 @@ mod tests {
 
     fn keys(devices: &[Device], wanted: &[&str]) -> Vec<String> {
         let wanted: Vec<String> = wanted.iter().map(|k| k.to_string()).collect();
-        resolve(devices, &wanted).unwrap().iter().map(|d| d.key().to_string()).collect()
+        resolve(devices, &wanted).unwrap().iter().map(|d| d.key(devices).to_string()).collect()
     }
 
     #[test]
@@ -303,6 +316,7 @@ mod tests {
             assert_eq!(keys(&all, every), ["emulator-5554", "emulator-5556"]);
         }
         assert_eq!(keys(&all, &["Tablet"]), ["Tablet"]);
+        assert_eq!(keys(&all[..1], &["emulator-5554"]), ["Pixel_9"]);
         assert!(resolve(&all, &["emulator-5560".into()]).is_err());
     }
 
