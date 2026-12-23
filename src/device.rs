@@ -6,7 +6,11 @@ use crate::ios::platform::IosSession;
 use crate::vega;
 use bytes::Bytes;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// A device still running after this probably lost only its stream.
+const SHUTDOWN_TIME: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -268,6 +272,34 @@ pub async fn connect(
         Platform::Ios => ios::platform::connect(cancel, d, progress).await.map(Session::Ios),
         Platform::Android => android::platform::connect(cancel, d, found).await.map(Session::Android),
         Platform::Vega => vega::connect(cancel, d).await.map(Session::Android),
+    }
+}
+
+async fn running(cancel: &CancellationToken, d: &Device) -> Result<bool> {
+    let listed = |all: Vec<Device>| all.iter().any(|x| x.booted && x.is(d));
+    Ok(match d.platform {
+        Platform::Ios => listed(ios::platform::devices(cancel).await?),
+        Platform::Android => listed(android::platform::devices().await),
+        Platform::Vega => listed(vega::devices()),
+    })
+}
+
+/// Waits until the device no longer runs, which can be seconds after its stream
+/// ended. False when cancelled. It must be missing twice, as a listing leaves out
+/// what it fails to read.
+pub async fn stops(cancel: &CancellationToken, d: &Device) -> bool {
+    let start = Instant::now();
+    let mut missing = 0;
+    loop {
+        missing = if matches!(running(cancel, d).await, Ok(false)) { missing + 1 } else { 0 };
+        if missing == 2 {
+            return true;
+        }
+        let interval = if missing > 0 || start.elapsed() < SHUTDOWN_TIME { Duration::from_millis(500) } else { Duration::from_secs(5) };
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = cancel.cancelled() => return false,
+        }
     }
 }
 

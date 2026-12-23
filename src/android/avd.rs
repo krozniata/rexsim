@@ -200,6 +200,16 @@ pub fn running(d: &Device) -> Option<Running> {
     pick(running_all(), &d.id, d.serial.as_deref())
 }
 
+/// Checks twice, as a discovery file may be read while it is being written.
+pub async fn gone(r: &Running) {
+    let mut missing = 0;
+    while missing < 2 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let there = running_all().iter().any(|x| x.id == r.id && x.port == r.port);
+        missing = if there { 0 } else { missing + 1 };
+    }
+}
+
 /// Without a serial, only an AVD's sole copy is certain to be the one meant.
 fn pick(running: Vec<Running>, id: &str, serial: Option<&str>) -> Option<Running> {
     let mut copies = running.into_iter().filter(|r| r.id == id);
