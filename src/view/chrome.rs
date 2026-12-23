@@ -4,7 +4,7 @@ use super::phone::{Phone, State};
 use super::picker::draw_picker;
 use super::theme::{Palette, sgr};
 use crate::device::Platform;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The tabs and the rule below them.
 pub const TOP_ROWS: usize = 2;
@@ -13,6 +13,10 @@ const ADD: &str = "+";
 const MORE_COLS: usize = 5;
 /// Columns the focus mark spans per column of screen.
 const MARK_SHARE: usize = 4;
+/// One lap of the lit stretch round a starting phone's outline.
+const LAP: Duration = Duration::from_millis(1600);
+/// The lit stretch is one in this many cells of the outline.
+const LIT_SHARE: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tab {
@@ -51,6 +55,7 @@ pub fn draw_chrome(a: &mut App) {
     for i in a.visible() {
         draw_frame(a, i);
     }
+    draw_starting(a);
     if a.phones.is_empty() && a.picker.is_none() {
         let dim = sgr(&[a.pal.dim]);
         a.t.write(&format!("\x1b[{};3H{dim}Press {}{dim} to choose a device", TOP_ROWS + 2, kbd(a.pal, "ctrl+o")));
@@ -156,6 +161,54 @@ pub fn draw_tabs(a: &mut App) {
     a.t.write(&rule);
 }
 
+/// Outlines each phone that is still starting, with a stretch of light going round.
+pub fn draw_starting(a: &mut App) {
+    let turn = (a.started.elapsed().as_secs_f64() / LAP.as_secs_f64()).fract();
+    let mut out = String::new();
+    for i in a.visible() {
+        let p = &a.phones[i];
+        if !matches!(p.state, State::Connecting { .. }) {
+            continue;
+        }
+        let r = p.rect;
+        let cells = outline(r.cols, r.rows);
+        let head = (turn * cells.len() as f64) as usize;
+        let lit = (cells.len() / LIT_SHARE).max(1);
+        for (k, (col, row, c)) in cells.iter().enumerate() {
+            let color = if (k + cells.len() - head) % cells.len() < lit { a.pal.accent } else { a.pal.frame };
+            out.push_str(&format!("\x1b[{};{}H{}{c}", r.row + row + 1, r.col + col + 1, sgr(&[color])));
+        }
+        let text = clip(starting(p), r.cols.saturating_sub(4));
+        let (col, row) = (r.col + r.cols.saturating_sub(width(&text)) / 2, r.row + r.rows / 2);
+        if r.rows > 2 {
+            out.push_str(&format!("\x1b[{};{}H{}{text}", row + 1, col + 1, sgr(&[a.pal.dim])));
+        }
+    }
+    if !out.is_empty() {
+        a.begin_sync();
+        a.t.write(&out);
+        a.t.write("\x1b[0m");
+        a.end_sync();
+    }
+}
+
+/// The cells of a rounded box, clockwise from the top left, as column, row and glyph.
+fn outline(cols: usize, rows: usize) -> Vec<(usize, usize, char)> {
+    if cols < 2 || rows < 2 {
+        return Vec::new();
+    }
+    let (right, bottom) = (cols - 1, rows - 1);
+    let mut cells = vec![(0, 0, '╭')];
+    cells.extend((1..right).map(|c| (c, 0, '─')));
+    cells.push((right, 0, '╮'));
+    cells.extend((1..bottom).map(|r| (right, r, '│')));
+    cells.push((right, bottom, '╯'));
+    cells.extend((1..right).rev().map(|c| (c, bottom, '─')));
+    cells.push((0, bottom, '╰'));
+    cells.extend((1..bottom).rev().map(|r| (0, r, '│')));
+    cells
+}
+
 fn starting(p: &Phone) -> &'static str {
     if p.device.booted { "connecting…" } else { "booting…" }
 }
@@ -187,17 +240,15 @@ fn tab_window(widths: &[usize], fixed: usize, active: usize, room: usize) -> (us
     }
 }
 
-/// The name, and how the device is doing when it isn't streaming.
+/// The name, in a color that tells how the device is doing.
 pub fn caption(a: &App, i: usize) -> Vec<(String, String)> {
     let p = &a.phones[i];
     let pal = a.pal;
     let name = |style: String| (p.device.name.clone(), style);
-    let detail = |text: &str| ("  ".to_string() + text, sgr(&[pal.dim]));
     match &p.state {
         State::Failed { .. } => vec![name(sgr(&[pal.err, "1"]))],
-        State::Connecting { .. } => vec![name(sgr(&[pal.dim])), detail(starting(p))],
         State::Ready { .. } if Some(p.id) == a.focus => vec![name(sgr(&[pal.accent, "1"]))],
-        State::Ready { .. } => vec![name(sgr(&[pal.dim]))],
+        State::Connecting { .. } | State::Ready { .. } => vec![name(sgr(&[pal.dim]))],
     }
 }
 
@@ -336,6 +387,15 @@ mod tests {
         assert_eq!(clip("hello world", 6), "hello…");
         assert_eq!(clip("hello", 0), "");
         assert_eq!(width("↑↓ é"), 4);
+    }
+
+    #[test]
+    fn an_outline_goes_once_round_the_box() {
+        let cells = outline(5, 4);
+        assert_eq!(cells.len(), 2 * (5 + 4) - 4);
+        let next_to = |a: &(usize, usize, char), b: &(usize, usize, char)| a.0.abs_diff(b.0) + a.1.abs_diff(b.1) == 1;
+        assert!((0..cells.len()).all(|k| next_to(&cells[k], &cells[(k + 1) % cells.len()])));
+        assert!(outline(1, 9).is_empty());
     }
 
     #[test]
