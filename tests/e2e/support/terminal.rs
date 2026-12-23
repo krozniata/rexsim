@@ -296,7 +296,7 @@ impl<'a> PaneBuilder<'a> {
     pub fn open(self) -> Pane {
         let mut ws = winsize(self.size.0, self.size.1);
         let (mut master, mut slave) = (0, 0);
-        let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
+        let r = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut ws) };
         assert_eq!(r, 0, "openpty: {}", std::io::Error::last_os_error());
         let (master, slave) = unsafe {
             // Kept from other tests' children, or a closed pane would seem open.

@@ -1,7 +1,7 @@
 //! `rexsim upgrade`, the notice that announces it, and install.sh.
 
 use crate::support::terminal::CTRL_C;
-use crate::support::world::write_script;
+use crate::support::world::{copy_program, write_script};
 use crate::support::{Output, World};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,7 +29,7 @@ fn released() -> &'static Path {
 fn installed(w: &World) -> PathBuf {
     let bin = w.home(".local/bin/rexsim");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::copy(released(), &bin).unwrap();
+    copy_program(released(), &bin);
     bin
 }
 
@@ -135,6 +135,12 @@ fn the_pane_announces_a_newer_release_only() {
 }
 
 fn install_script(w: &World, version: Option<&str>) -> Output {
+    install_script_on(w, version, "1")
+}
+
+fn install_script_on(w: &World, version: Option<&str>, arm64: &str) -> Output {
+    w.tool("uname", "echo Darwin");
+    w.tool("sysctl", &format!("echo {arm64}"));
     let mut c = w.command("/bin/sh");
     c.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"));
     if let Some(v) = version {
@@ -177,8 +183,7 @@ fn the_install_script_refuses_what_it_should() {
 
     let intel = World::new();
     publish(&intel, "1.3.0");
-    intel.tool("sysctl", "echo 0");
-    let out = install_script(&intel, None);
+    let out = install_script_on(&intel, None, "0");
     assert!(!out.ok);
     assert!(out.stderr.contains("Apple Silicon"), "{}", out.stderr);
 }

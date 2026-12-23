@@ -1,5 +1,5 @@
 use crate::support::World;
-use crate::support::world::REXSIM;
+use crate::support::world::{REXSIM, copy_program};
 
 const REQUIRE: &str = r#"require("rexsim")"#;
 const INIT: &str = ".config/rex/init.lua";
@@ -69,7 +69,7 @@ fn install_quotes_an_awkward_path() {
     let w = World::new();
     let bin = w.home("it's \"mine\"/rexsim");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    std::fs::copy(REXSIM, &bin).unwrap();
+    copy_program(REXSIM.as_ref(), &bin);
     let out = w.finish(w.command(&bin).arg("install"));
     assert!(out.ok, "{}", out.stderr);
     assert!(w.read(ACTION).contains(r#"/it's \"mine\"/rexsim""#));

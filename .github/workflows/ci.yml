@@ -15,8 +15,9 @@ concurrency:
 
 jobs:
   check:
-    # rexsim drives macOS simulators and builds only there.
-    runs-on: macos-latest
+    # rexsim ships only for macOS, but those runners can queue until the job
+    # is dropped, so pull requests are checked on Linux.
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -25,6 +26,19 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  macos:
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked

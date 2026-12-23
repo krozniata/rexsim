@@ -234,16 +234,25 @@ impl Drop for World {
 }
 
 pub fn write_script(path: &Path, text: &str) {
-    std::fs::write(path, text).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let draft = path.with_extension("draft");
+    std::fs::write(&draft, text).unwrap();
+    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+    copy_program(&draft, path);
+    std::fs::remove_file(draft).unwrap();
+}
+
+/// Copies in another process: Linux refuses to run a file that is open for
+/// writing, and a child another test starts meanwhile would hold ours open.
+pub fn copy_program(from: &Path, to: &Path) {
+    assert!(Command::new("/bin/cp").arg("-p").arg(from).arg(to).status().unwrap().success());
 }
 
 /// One simulator per line, so sed can change its state.
 const SIMCTL: &str = r#"
 case "$2" in
 list) cat '{{list}}' ;;
-bootstatus) sed -i '' "/$3/s/Shutdown/Booted/" '{{list}}' ;;
-shutdown) sed -i '' "/$3/s/Booted/Shutdown/" '{{list}}' ;;
+bootstatus) sed "/$3/s/Shutdown/Booted/" '{{list}}' > '{{list}}.new' && mv '{{list}}.new' '{{list}}' ;;
+shutdown) sed "/$3/s/Booted/Shutdown/" '{{list}}' > '{{list}}.new' && mv '{{list}}.new' '{{list}}' ;;
 esac"#;
 
 /// Downloads what the test published under the URL's last part. The latest
