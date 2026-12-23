@@ -46,7 +46,7 @@ pub enum AppEvent {
 
 const STATUS_TIME: Duration = Duration::from_millis(4000);
 const STREAM_FPS: f64 = 60.0;
-const SPIN_STEP: Duration = Duration::from_millis(50);
+const SPIN_STEP: Duration = Duration::from_millis(16);
 const FETCH_TIMEOUT: Duration = Duration::from_millis(200);
 const THEME_TIMEOUT: Duration = Duration::from_millis(300);
 const THEME_RETRY: Duration = Duration::from_millis(50);
@@ -209,7 +209,7 @@ impl App {
             let ev = tokio::select! {
                 ev = self.rx.recv() => ev,
                 _ = spin.tick(), if self.phones.iter().any(|p| matches!(p.state, State::Connecting { .. })) => {
-                    draw_starting(self);
+                    draw_starting(self, false);
                     continue;
                 }
             };
