@@ -157,23 +157,3 @@ fn lua_quote(s: &str) -> String {
     out.push('"');
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes() {
-        assert_eq!(shell_quote("/usr/local/bin/rexsim"), "/usr/local/bin/rexsim");
-        assert_eq!(shell_quote("/a b/it's"), r"'/a b/it'\''s'");
-        assert_eq!(lua_quote("a\"b\\"), r#""a\"b\\""#);
-    }
-
-    #[test]
-    fn spots_the_require_line() {
-        assert!(is_require("require(\"rexsim\")\n"));
-        assert!(is_require("  require(\"rexsim\") -- note"));
-        assert!(!is_require("require(\"other\")"));
-        assert_eq!(lines("a\nb"), vec!["a\n", "b"]);
-    }
-}

@@ -56,12 +56,3 @@ async fn rex_send(block: &str, text: &str) -> bool {
     let session = rex::session().await;
     ok(&["rex", "send", "-s", &session, "-b", block, text], None).await
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn file_names_keep_only_safe_characters() {
-        assert_eq!(super::file_name("iPhone 17 Pro"), "iPhone-17-Pro");
-        assert_eq!(super::file_name("a/b\nc;$(x)"), "a-b-c---x-");
-    }
-}

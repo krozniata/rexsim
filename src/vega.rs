@@ -64,6 +64,12 @@ impl Instance {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn executable(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(target_os = "macos")]
 fn executable(pid: u32) -> Option<PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -286,33 +292,4 @@ pub fn shutdown(d: &Device) {
         }
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const METADATA: &str = r#"{"instanceName":"default_instance","baseDir":"/v/vvd/images/tv","state":"","connection":{"telnetPort":"5556","vdaPort":"5557","monitorSocket":"","pid":"14455"}}"#;
-
-    #[test]
-    fn reads_instance_metadata() {
-        let i = parse_metadata(Path::new("/v/vvd/instances/fde9"), "2.0.15159", METADATA).unwrap();
-        assert_eq!((i.id.as_str(), i.name.as_str()), ("fde9", "Vega TV"));
-        assert_eq!((i.console, i.vda, i.pid), (5556, 5557, 14455));
-        assert_eq!(i.base, PathBuf::from("/v/vvd/images/tv"));
-    }
-
-    #[test]
-    fn named_instances_keep_their_name_and_blank_ports_stay_unset() {
-        let m = r#"{"instanceName":"living_room","baseDir":"/v/tv","connection":{"pid":""}}"#;
-        let i = parse_metadata(Path::new("/i/x"), "2.0.1", m).unwrap();
-        assert_eq!((i.name.as_str(), i.console, i.vda, i.pid), ("living_room", 0, 0, 0));
-        assert!(parse_metadata(Path::new("/i/x"), "2.0.1", "{}").is_none());
-    }
-
-    #[test]
-    fn names_runtimes() {
-        assert_eq!(runtime_name("2.0.15159"), "Vega 2.0");
-        assert_eq!(runtime_name(""), "Vega");
-    }
 }

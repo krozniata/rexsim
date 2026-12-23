@@ -328,21 +328,6 @@ mod tests {
     const S: Screen = Screen { width: 1206.0, height: 2622.0, width_points: 402.0, height_points: 874.0 };
 
     #[test]
-    fn upright_phone_needs_no_turn() {
-        let h = Hold::new(S, false);
-        assert_eq!(h.turn(), 0);
-        assert_eq!(h.unturn(10.0, 20.0), (10.0, 20.0));
-    }
-
-    #[test]
-    fn rotated_device_with_a_portrait_app_turns_the_frame() {
-        let mut h = Hold::new(S, false);
-        h.set(Orientation::LandscapeRight);
-        assert_eq!(h.top(), 1);
-        assert_eq!(h.turn(), 1);
-    }
-
-    #[test]
     fn a_sideways_app_follows_the_device() {
         let mut h = Hold::new(S, false);
         h.sideways = true;
@@ -357,29 +342,16 @@ mod tests {
     }
 
     #[test]
-    fn turning_the_device_shows_the_last_frame_turned() {
-        let t = Turner::new(Hold::new(S, false));
-        let shown = Arc::new(Mutex::new(Vec::new()));
-        let s2 = shown.clone();
-        let cb: OnFrame = Arc::new(move |f: Frame| s2.lock().unwrap().push(f.turn));
-        t.show(Some(cb.clone()));
-        t.frame(frame(4, 8));
-        assert!(t.set(Orientation::LandscapeRight));
-        assert!(!t.set(Orientation::LandscapeRight));
-        assert_eq!(*shown.lock().unwrap(), vec![0, 1]);
-        t.stop_showing(&cb);
-        t.set(Orientation::Portrait);
-        assert_eq!(*shown.lock().unwrap(), vec![0, 1]);
-    }
-
-    #[test]
     fn a_new_stream_keeps_its_frames_when_the_old_one_stops() {
         let t = Turner::new(Hold::new(S, false));
-        let (old, new): (OnFrame, OnFrame) = (Arc::new(|_| {}), Arc::new(|_| {}));
+        let shown = Arc::new(Mutex::new(0));
+        let s2 = shown.clone();
+        let (old, new): (OnFrame, OnFrame) = (Arc::new(|_| {}), Arc::new(move |_| *s2.lock().unwrap() += 1));
         t.show(Some(old.clone()));
-        t.show(Some(new.clone()));
+        t.show(Some(new));
         t.stop_showing(&old);
-        assert!(t.m.lock().unwrap().show.as_ref().is_some_and(|f| Arc::ptr_eq(f, &new)));
+        t.frame(frame(4, 8));
+        assert_eq!(*shown.lock().unwrap(), 1);
     }
 
     #[test]

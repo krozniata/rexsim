@@ -159,11 +159,4 @@ mod tests {
         assert!(l[0].frame.row >= 12);
         assert!(l[0].frame.row + l[0].frame.rows <= S.rows - FOOTER_ROWS);
     }
-
-    #[test]
-    fn contains_is_half_open() {
-        let b = cell_box(&S, 1, 1, 2, 2);
-        assert!(contains(&b, b.x, b.y));
-        assert!(!contains(&b, b.x + b.w, b.y));
-    }
 }

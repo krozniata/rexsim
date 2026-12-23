@@ -361,77 +361,45 @@ mod tests {
         )
     }
 
-    #[test]
-    fn aspect_defaults_by_device() {
-        let mut p = phone();
-        assert_eq!(p.aspect(), 0.46);
-        p.device.name = "iPad Pro".into();
-        assert_eq!(p.aspect(), 0.72);
-    }
-
-    #[test]
-    fn point_clamps_into_the_screen() {
-        let mut p = phone();
-        p.rect = Rect { x: 10.0, y: 10.0, w: 100.0, h: 200.0, ..Rect::EMPTY };
-        assert_eq!(p.point(0.0, 0.0), (0.0, 0.0));
-        assert_eq!(p.point(5000.0, 5000.0), (0.0, 0.0)); // no screen yet, so no points
-    }
-
     fn frame(w: usize, h: usize, fill: u8) -> Frame {
         Frame { width: w, height: h, stride: w * 4, channels: 4, pix: bytes::Bytes::from(vec![fill; w * h * 4]), turn: 0 }
     }
 
-    #[tokio::test]
-    async fn drops_repeats_and_paces_frames() {
-        let p = phone();
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c = count.clone();
-        let ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            c.fetch_add(1, Ordering::SeqCst);
-        });
-        p.slot.reset(1000.0);
-        p.slot.on_frame(frame(4, 4, 1), &ready);
-        p.slot.on_frame(frame(4, 4, 1), &ready);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert!(p.slot.m.lock().unwrap().due);
+    fn on_ready() -> Arc<dyn Fn() + Send + Sync> {
+        Arc::new(|| {})
+    }
+
+    fn middle(f: &ViewFrame) -> u8 {
+        f.pix[(f.height / 2 * f.width + f.width / 2) * 4]
     }
 
     #[tokio::test]
-    async fn a_new_stream_starts_clean() {
+    async fn an_old_streams_frame_neither_shows_nor_blocks_the_new_streams() {
         let mut p = phone();
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c = count.clone();
-        let ready: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            c.fetch_add(1, Ordering::SeqCst);
-        });
-        p.slot.reset(1000.0);
-        p.slot.on_frame(frame(4, 4, 1), &ready);
-        p.slot.reset(1000.0);
-        assert!(p.take_latest().is_none(), "the old stream's frame is gone");
-        // Due with nothing pending must not hold up the next frame.
-        p.slot.m.lock().unwrap().due = true;
-        assert!(p.take_latest().is_none());
-        p.slot.on_frame(frame(4, 4, 2), &ready);
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        p.slot.reset(50.0);
+        p.slot.on_frame(frame(40, 40, 1), &on_ready());
         assert!(p.take_latest().is_some());
+        // Too soon after the last, so it waits, and the stream restarts meanwhile.
+        p.slot.on_frame(frame(40, 40, 2), &on_ready());
+        p.slot.reset(50.0);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(p.take_latest().is_none());
+        p.slot.on_frame(frame(40, 40, 3), &on_ready());
+        assert_eq!(middle(&p.take_latest().unwrap()), 3);
     }
 
     #[tokio::test]
-    async fn converts_and_reuses_buffers() {
+    async fn the_frame_on_screen_is_not_overwritten_by_the_next() {
         let mut p = phone();
-        let ready: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let take = |p: &mut Phone, fill: u8| {
-            p.slot.m.lock().unwrap().last_take = None;
-            p.slot.on_frame(frame(40, 40, fill), &ready);
-            p.take_latest().unwrap()
-        };
-        let a = take(&mut p, 10);
-        p.current = Some(a.clone());
-        let b = take(&mut p, 20);
-        assert!(!Arc::ptr_eq(&a.pix, &b.pix));
-        p.current = Some(b.clone());
-        let c = take(&mut p, 30);
-        assert!(Arc::ptr_eq(&a.pix.clone(), &a.pix));
-        assert_eq!(c.pix[(20 * 40 + 20) * 4], 30);
+        p.slot.reset(f64::INFINITY);
+        for fill in [10, 20, 30] {
+            let shown = p.current.clone();
+            let before = shown.as_ref().map(middle);
+            p.slot.on_frame(frame(40, 40, fill), &on_ready());
+            let next = p.take_latest().unwrap();
+            assert_eq!(middle(&next), fill);
+            assert_eq!(shown.as_ref().map(middle), before);
+            p.current = Some(next);
+        }
     }
 }

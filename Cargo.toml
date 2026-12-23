@@ -26,3 +26,6 @@ tonic-prost-build = "0.14.9"
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+vt100 = "0.18.1"

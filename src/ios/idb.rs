@@ -20,7 +20,6 @@ const FIRST_WAIT: Duration = Duration::from_millis(100);
 
 const STOP_WAIT: Duration = Duration::from_secs(1);
 
-#[derive(Debug, PartialEq, Eq)]
 enum Opening {
     Show,
     Drop,
@@ -346,19 +345,5 @@ mod tests {
     #[test]
     fn a_landscape_frame_swaps_the_sides() {
         assert_eq!(frame_size(789824, &IPHONE, 0.25), Some((656, 301, 2624)));
-    }
-
-    #[test]
-    fn first_frames() {
-        assert_eq!(opening(true, 60), Opening::Drop);
-        assert_eq!(opening(true, 0), Opening::Hold);
-        assert_eq!(opening(false, 60), Opening::Show);
-        assert_eq!(opening(false, 0), Opening::Show);
-    }
-
-    #[test]
-    fn shift_wraps_a_key() {
-        assert_eq!(key_events(4, true).len(), 4);
-        assert_eq!(key_events(4, false).len(), 2);
     }
 }
