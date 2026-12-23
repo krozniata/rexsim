@@ -35,6 +35,7 @@ pub enum AppEvent {
     Winch,
     Tick,
     Wheel,
+    Found { id: u64, serial: String },
     Dialed(Connection),
     Error(String),
     Show { keys: Vec<String>, reply: oneshot::Sender<Reply> },
@@ -203,6 +204,11 @@ impl App {
             match ev {
                 AppEvent::Quit => return Ok(()),
                 AppEvent::Failure { id, err } => self.stream_failed(id, err).await,
+                AppEvent::Found { id, serial } => {
+                    if let Some(p) = self.phone_mut(id) {
+                        p.device.serial = Some(serial);
+                    }
+                }
                 AppEvent::Ready => {
                     self.ready.store(false, Ordering::SeqCst);
                     for i in 0..self.phones.len() {
@@ -360,13 +366,18 @@ impl App {
                         }
                     }
                 });
-                if let Some(serial) = session.serial() {
-                    self.phones[i].device.serial = Some(serial.to_string());
-                }
                 self.phones[i].input = Some(itx);
+                self.phones[i].device.booted = true;
                 self.phones[i].state = State::Ready { session };
             }
-            Err(e) => self.phones[i].state = State::Failed { reason: e.0, session: None },
+            Err(e) => {
+                let p = &mut self.phones[i];
+                // The AVD may come up on another port next time.
+                if !p.device.booted {
+                    p.device.stopped();
+                }
+                p.state = State::Failed { reason: e.0, session: None };
+            }
         }
         self.relayout();
         if let Some(w) = warning {
@@ -700,8 +711,8 @@ impl App {
         Some(p)
     }
 
-    pub fn restart(&mut self, id: u64) -> u64 {
-        let device = self.phones[self.index(id).unwrap()].device.clone();
+    /// With the device as listed now, since it may have stopped or moved to another port.
+    pub fn restart(&mut self, id: u64, device: Device) -> u64 {
         self.forget(id);
         self.add(vec![device])[0]
     }

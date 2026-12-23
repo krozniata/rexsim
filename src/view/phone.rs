@@ -170,7 +170,11 @@ impl Phone {
             let progress = move |text: String| {
                 let _ = ptx.send(AppEvent::Error(text));
             };
-            let result = device::connect(&cancel, &device, &progress).await.map(Arc::new);
+            let ftx = tx.clone();
+            let found = move |serial: String| {
+                let _ = ftx.send(AppEvent::Found { id, serial });
+            };
+            let result = device::connect(&cancel, &device, &progress, &found).await.map(Arc::new);
             let _ = tx.send(AppEvent::Dialed(Connection { id, result }));
         });
     }
