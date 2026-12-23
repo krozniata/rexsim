@@ -4,8 +4,8 @@ use super::chrome::{TOP_ROWS, clip, draw_chrome, width};
 use super::groups::{Entry, entry_of, group_entries, platform_name, scroll_to};
 use super::layout::FOOTER_ROWS;
 use super::phone::State;
+use super::roster;
 use super::theme::sgr;
-use crate::device;
 use crate::device::Device;
 use crate::terminal::input::{Key, Mouse};
 
@@ -28,20 +28,23 @@ impl Picker {
         self.found().into_iter().map(|i| &self.devices[i]).collect()
     }
 
-    /// One of several copies of an AVD goes, since only the AVD can be started again.
     fn mark_stopped(&mut self, stopped: &Device) {
-        let same = |d: &Device| d.platform == stopped.platform && d.id == stopped.id;
-        if self.devices.iter().filter(|d| same(d)).count() < 2 {
-            self.devices.iter_mut().filter(|d| d.is(stopped)).for_each(Device::stopped);
-            return;
-        }
-        let Some(gone) = self.devices.iter().position(|d| same(d) && d.serial.is_some() && d.serial == stopped.serial) else { return };
-        if let Some(at) = self.found().iter().position(|&i| i == gone)
+        let found = self.found();
+        if let Some(gone) = roster::mark_stopped(&mut self.devices, stopped)
+            && let Some(at) = found.iter().position(|&i| i == gone)
             && at < self.sel
         {
             self.sel -= 1;
         }
-        self.devices.remove(gone);
+    }
+
+    /// The selection stays on its device, wherever that is now.
+    fn update(&mut self, devices: Vec<Device>) {
+        let selected = self.found().get(self.sel).map(|&i| self.devices[i].clone());
+        self.devices = devices;
+        let found = self.found();
+        let at = selected.and_then(|s| found.iter().position(|&i| self.devices[i].is(&s)));
+        self.sel = at.unwrap_or(self.sel.min(found.len().saturating_sub(1)));
     }
 
     fn found(&self) -> Vec<usize> {
@@ -64,18 +67,14 @@ pub fn picker_rows(a: &App) -> usize {
     (CHROME_ROWS + list).min((free / 2).max(CHROME_ROWS + MIN_LIST_ROWS))
 }
 
+/// Opens on the last listing, as a new one takes a while, and follows that once it is in.
 pub async fn toggle_picker(a: &mut App, select: Option<&Device>) {
     if a.picker.is_some() {
         animate(a, |a| a.picker = None).await;
         return;
     }
-    let devices = match device::devices(&a.abort).await {
-        Ok(d) => d,
-        Err(e) => {
-            a.flash(&e.0);
-            return;
-        }
-    };
+    let devices = a.roster.devices.clone();
+    a.refresh();
     let sel = devices.iter().position(|d| select.is_some_and(|s| s.is(d))).unwrap_or(0);
     animate(a, move |a| a.picker = Some(Picker { devices, query: String::new(), sel, offset: 0 })).await;
 }
@@ -120,10 +119,21 @@ async fn toggle_device(a: &mut App) {
     .await;
 }
 
-pub fn mark_shut_down(a: &mut App, stopped: &Device) {
+pub fn mark_stopped(a: &mut App, stopped: &Device) {
+    roster::mark_stopped(&mut a.roster.devices, stopped);
     if let Some(p) = a.picker.as_mut() {
         p.mark_stopped(stopped);
     }
+}
+
+pub fn update_picker(a: &mut App) {
+    let rows = picker_rows(a);
+    let Some(p) = a.picker.as_mut() else { return };
+    if p.devices == a.roster.devices {
+        return;
+    }
+    p.update(a.roster.devices.clone());
+    if picker_rows(a) == rows { draw_chrome(a) } else { a.relayout() }
 }
 
 pub fn picker_paste(a: &mut App, text: &str) {
@@ -286,5 +296,23 @@ mod tests {
         p.mark_stopped(&copy(5556));
         let d = &p.devices[0];
         assert_eq!((d.name.as_str(), d.booted, d.serial.as_deref()), ("Pixel", false, None));
+    }
+
+    #[test]
+    fn a_new_listing_keeps_the_selected_device_selected() {
+        let sim = |id: &str| Device {
+            id: id.into(),
+            name: id.into(),
+            runtime: String::new(),
+            booted: false,
+            platform: Platform::Ios,
+            serial: None,
+        };
+        let mut p = Picker { devices: vec![sim("a"), sim("b")], query: String::new(), sel: 1, offset: 0 };
+        p.update(vec![sim("b"), sim("c"), sim("a")]);
+        assert_eq!(p.sel, 0);
+        p.sel = 2;
+        p.update(vec![sim("b")]);
+        assert_eq!(p.sel, 0);
     }
 }
