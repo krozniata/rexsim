@@ -2,9 +2,9 @@ use super::app::App;
 use super::layout::GAP_COLS;
 use super::phone::{Phone, State};
 use super::picker::draw_picker;
-use super::theme::{Palette, sgr};
+use super::theme::{Palette, blend, sgr};
 use crate::device::Platform;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The tabs and the rule below them.
 pub const TOP_ROWS: usize = 2;
@@ -13,6 +13,13 @@ const ADD: &str = "+";
 const MORE_COLS: usize = 5;
 /// Columns the focus mark spans per column of screen.
 const MARK_SHARE: usize = 4;
+/// One lap of the light round a starting phone's outline.
+const LAP: Duration = Duration::from_millis(2400);
+/// Shares of a lap that the light fades in and out over.
+const GLOW_HEAD: f64 = 0.04;
+const GLOW_TAIL: f64 = 0.3;
+/// Redrawn behind the light, for steps that come late.
+const GLOW_WAKE: f64 = 0.1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Tab {
@@ -51,6 +58,7 @@ pub fn draw_chrome(a: &mut App) {
     for i in a.visible() {
         draw_frame(a, i);
     }
+    draw_starting(a, true);
     if a.phones.is_empty() && a.picker.is_none() {
         let dim = sgr(&[a.pal.dim]);
         a.t.write(&format!("\x1b[{};3H{dim}Press {}{dim} to choose a device", TOP_ROWS + 2, kbd(a.pal, "ctrl+o")));
@@ -156,6 +164,73 @@ pub fn draw_tabs(a: &mut App) {
     a.t.write(&rule);
 }
 
+/// Outlines each phone that is still starting, with a light going round. Between
+/// full redraws only the cells near the light are drawn.
+pub fn draw_starting(a: &mut App, full: bool) {
+    let turn = (a.started.elapsed().as_secs_f64() / LAP.as_secs_f64()).fract();
+    let (cw, ch) = (a.size.cell_width(), a.size.cell_height());
+    let mut out = String::new();
+    for i in a.visible() {
+        let p = &a.phones[i];
+        if !matches!(p.state, State::Connecting { .. }) {
+            continue;
+        }
+        let r = p.rect;
+        let lap = 2.0 * (r.cols.saturating_sub(1) as f64 * cw + r.rows.saturating_sub(1) as f64 * ch);
+        for (k, (col, row, c)) in outline(r.cols, r.rows).into_iter().enumerate() {
+            let at = way_round(k, r.cols, r.rows, cw, ch) / lap;
+            let behind = (turn - at).rem_euclid(1.0);
+            if full || behind < GLOW_TAIL + GLOW_WAKE || behind > 1.0 - GLOW_HEAD {
+                let color = blend(a.pal.frame, a.pal.accent, glow(behind));
+                out.push_str(&format!("\x1b[{};{}H{}{c}", r.row + row + 1, r.col + col + 1, sgr(&[&color])));
+            }
+        }
+        if full && r.rows > 2 {
+            let text = clip(starting(p), r.cols.saturating_sub(4));
+            let (col, row) = (r.col + r.cols.saturating_sub(width(&text)) / 2, r.row + r.rows / 2);
+            out.push_str(&format!("\x1b[{};{}H{}{text}", row + 1, col + 1, sgr(&[a.pal.dim])));
+        }
+    }
+    if !out.is_empty() {
+        a.begin_sync();
+        a.t.write(&out);
+        a.t.write("\x1b[0m");
+        a.end_sync();
+    }
+}
+
+/// How lit a cell is, by the share of a lap that the light is past it.
+fn glow(behind: f64) -> f64 {
+    if behind > 1.0 - GLOW_HEAD {
+        return 1.0 - (1.0 - behind) / GLOW_HEAD;
+    }
+    (1.0 - behind / GLOW_TAIL).max(0.0).powi(2)
+}
+
+/// Pixels along the outline to its k-th cell, as cells are taller than wide.
+fn way_round(k: usize, cols: usize, rows: usize, cw: f64, ch: f64) -> f64 {
+    let (w, h) = (cols - 1, rows - 1);
+    let across = k.min(w) + k.saturating_sub(w + h).min(w);
+    (across as f64) * cw + ((k - across) as f64) * ch
+}
+
+/// The cells of a rounded box, clockwise from the top left, as column, row and glyph.
+fn outline(cols: usize, rows: usize) -> Vec<(usize, usize, char)> {
+    if cols < 2 || rows < 2 {
+        return Vec::new();
+    }
+    let (right, bottom) = (cols - 1, rows - 1);
+    let mut cells = vec![(0, 0, '╭')];
+    cells.extend((1..right).map(|c| (c, 0, '─')));
+    cells.push((right, 0, '╮'));
+    cells.extend((1..bottom).map(|r| (right, r, '│')));
+    cells.push((right, bottom, '╯'));
+    cells.extend((1..right).rev().map(|c| (c, bottom, '─')));
+    cells.push((0, bottom, '╰'));
+    cells.extend((1..bottom).rev().map(|r| (0, r, '│')));
+    cells
+}
+
 fn starting(p: &Phone) -> &'static str {
     if p.device.booted { "connecting…" } else { "booting…" }
 }
@@ -187,17 +262,15 @@ fn tab_window(widths: &[usize], fixed: usize, active: usize, room: usize) -> (us
     }
 }
 
-/// The name, and how the device is doing when it isn't streaming.
+/// The name, in a color that tells how the device is doing.
 pub fn caption(a: &App, i: usize) -> Vec<(String, String)> {
     let p = &a.phones[i];
     let pal = a.pal;
     let name = |style: String| (p.device.name.clone(), style);
-    let detail = |text: &str| ("  ".to_string() + text, sgr(&[pal.dim]));
     match &p.state {
         State::Failed { .. } => vec![name(sgr(&[pal.err, "1"]))],
-        State::Connecting { .. } => vec![name(sgr(&[pal.dim])), detail(starting(p))],
         State::Ready { .. } if Some(p.id) == a.focus => vec![name(sgr(&[pal.accent, "1"]))],
-        State::Ready { .. } => vec![name(sgr(&[pal.dim]))],
+        State::Connecting { .. } | State::Ready { .. } => vec![name(sgr(&[pal.dim]))],
     }
 }
 
@@ -336,6 +409,24 @@ mod tests {
         assert_eq!(clip("hello world", 6), "hello…");
         assert_eq!(clip("hello", 0), "");
         assert_eq!(width("↑↓ é"), 4);
+    }
+
+    #[test]
+    fn an_outline_goes_once_round_the_box() {
+        let cells = outline(5, 4);
+        assert_eq!(cells.len(), 2 * (5 + 4) - 4);
+        let next_to = |a: &(usize, usize, char), b: &(usize, usize, char)| a.0.abs_diff(b.0) + a.1.abs_diff(b.1) == 1;
+        assert!((0..cells.len()).all(|k| next_to(&cells[k], &cells[(k + 1) % cells.len()])));
+        assert!(outline(1, 9).is_empty());
+    }
+
+    #[test]
+    fn the_light_moves_evenly_and_fades() {
+        let at: Vec<f64> = (0..14).map(|k| way_round(k, 5, 4, 1.0, 2.0)).collect();
+        assert_eq!(at, [0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0]);
+        assert_eq!((glow(0.0), glow(0.5)), (1.0, 0.0));
+        assert!(glow(0.1) > glow(0.2) && glow(0.99) > glow(0.97));
+        assert_eq!(blend("38;2;0;0;0", "38;2;200;100;50", 0.5), "38;2;100;50;25");
     }
 
     #[test]

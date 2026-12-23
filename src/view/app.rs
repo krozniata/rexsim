@@ -1,4 +1,4 @@
-use super::chrome::{TOP_ROWS, Tab, active_tab, draw_chrome, tab_order};
+use super::chrome::{TOP_ROWS, Tab, active_tab, draw_chrome, draw_starting, tab_order};
 use super::layout::{Rect, compute_layout};
 use super::phone::{Action, Connection, Phone, State, ViewFrame};
 use super::picker::{Picker, mark_shut_down, picker_key, picker_paste, picker_rows, toggle_picker};
@@ -46,6 +46,7 @@ pub enum AppEvent {
 
 const STATUS_TIME: Duration = Duration::from_millis(4000);
 const STREAM_FPS: f64 = 60.0;
+const SPIN_STEP: Duration = Duration::from_millis(16);
 const FETCH_TIMEOUT: Duration = Duration::from_millis(200);
 const THEME_TIMEOUT: Duration = Duration::from_millis(300);
 const THEME_RETRY: Duration = Duration::from_millis(50);
@@ -131,6 +132,7 @@ pub struct App {
     /// Placements of removed phones, deleted on the next redraw.
     pub gone: Vec<Placer>,
     quit: bool,
+    pub started: Instant,
 
     pub status: String,
     pub status_until: Option<Instant>,
@@ -161,6 +163,7 @@ impl App {
             pointer: Pointer::default(),
             gone: Vec::new(),
             quit: false,
+            started: Instant::now(),
             status: String::new(),
             status_until: None,
             upgrade: None,
@@ -200,8 +203,17 @@ impl App {
                 }
             }
         }));
+        let mut spin = tokio::time::interval(SPIN_STEP);
+        spin.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let Some(ev) = self.rx.recv().await else { return Ok(()) };
+            let ev = tokio::select! {
+                ev = self.rx.recv() => ev,
+                _ = spin.tick(), if self.phones.iter().any(|p| matches!(p.state, State::Connecting { .. })) => {
+                    draw_starting(self, false);
+                    continue;
+                }
+            };
+            let Some(ev) = ev else { return Ok(()) };
             match ev {
                 AppEvent::Quit => return Ok(()),
                 AppEvent::Failure { id, err } => self.stream_failed(id, err).await,
