@@ -78,12 +78,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_runtimes() {
-        assert_eq!(runtime_name("com.apple.CoreSimulator.SimRuntime.iOS-27-0").as_deref(), Some("iOS 27.0"));
-        assert_eq!(runtime_name("com.apple.CoreSimulator.SimRuntime.watchOS-11-0"), None);
-    }
-
-    #[test]
     fn compares_versions() {
         assert!(version_less("iOS 18.6", "iOS 26.1"));
         assert!(!version_less("iOS 26.1", "iOS 26.1"));

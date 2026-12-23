@@ -5,7 +5,9 @@ use crate::paths::home;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// A folder takes one file, and the usual soft limit is 256.
 const OPEN_FILES: libc::rlim_t = 4096;
@@ -37,6 +39,7 @@ fn paths() -> Vec<PathBuf> {
     inside.chain([simulators.clone(), emulators.clone()]).collect()
 }
 
+#[cfg(target_os = "macos")]
 fn watch(paths: &[PathBuf]) -> Option<(OwnedFd, Vec<OwnedFd>)> {
     let queue = owned(unsafe { libc::kqueue() })?;
     let open: Vec<OwnedFd> = paths.iter().filter_map(|p| open(p)).collect();
@@ -55,6 +58,7 @@ fn watch(paths: &[PathBuf]) -> Option<(OwnedFd, Vec<OwnedFd>)> {
 }
 
 /// Blocks until a watched path changes.
+#[cfg(target_os = "macos")]
 fn next(queue: &OwnedFd) -> bool {
     let mut event = unsafe { std::mem::zeroed::<libc::kevent>() };
     loop {
@@ -68,9 +72,34 @@ fn next(queue: &OwnedFd) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn open(path: &Path) -> Option<OwnedFd> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     owned(unsafe { libc::open(path.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) })
+}
+
+/// Only for the tests, which also run on Linux.
+#[cfg(target_os = "linux")]
+fn watch(paths: &[PathBuf]) -> Option<(OwnedFd, Vec<OwnedFd>)> {
+    let queue = owned(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) })?;
+    let events = libc::IN_MODIFY | libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVE | libc::IN_DELETE_SELF;
+    let added = paths.iter().filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok());
+    let added = added.filter(|p| unsafe { libc::inotify_add_watch(queue.as_raw_fd(), p.as_ptr(), events) } >= 0).count();
+    (added > 0).then_some((queue, Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn next(queue: &OwnedFd) -> bool {
+    let mut events = [0u8; 4096];
+    loop {
+        let n = unsafe { libc::read(queue.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
+        if n >= 0 {
+            return n > 0;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 fn owned(fd: i32) -> Option<OwnedFd> {

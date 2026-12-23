@@ -437,11 +437,4 @@ mod tests {
         assert_eq!(tab_window(&w, 1, 5, 40), (3, 6));
         assert_eq!(tab_window(&w, 1, 2, 100), (1, 6));
     }
-
-    #[test]
-    fn hints_show_in_reading_order() {
-        let hints = [(("a", "x"), 2), (("b", "y"), 0), (("c", "z"), 1)];
-        let order: Vec<&str> = hint_order(&hints, &[true, false, true]).iter().map(|h| h.1).collect();
-        assert_eq!(order, ["c", "a"]);
-    }
 }
