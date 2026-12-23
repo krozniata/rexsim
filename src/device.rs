@@ -16,6 +16,7 @@ pub enum Platform {
 }
 
 /// id is a UDID, AVD name or Vega instance; serial is a running emulator's adb serial.
+/// Read-only copies of one AVD share its id, so only the serial tells them apart.
 #[derive(Clone, Debug)]
 pub struct Device {
     pub id: String,
@@ -24,6 +25,36 @@ pub struct Device {
     pub booted: bool,
     pub platform: Platform,
     pub serial: Option<String>,
+}
+
+impl Device {
+    /// An emulator has no serial until it runs, so a missing one matches any copy.
+    pub fn is(&self, other: &Device) -> bool {
+        self.platform == other.platform
+            && self.id == other.id
+            && match (&self.serial, &other.serial) {
+                (Some(a), Some(b)) => a == b || self.platform != Platform::Android,
+                _ => true,
+            }
+    }
+
+    /// What `find` resolves back to this device alone.
+    pub fn key(&self) -> &str {
+        match &self.serial {
+            Some(s) if self.platform == Platform::Android => s,
+            _ => &self.id,
+        }
+    }
+
+    fn is_called(&self, name: &str) -> bool {
+        let suffix = self.serial.as_deref().map(copy_suffix).unwrap_or_default();
+        self.name.eq_ignore_ascii_case(name) || self.name.strip_suffix(&suffix).is_some_and(|n| n.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Follows the name of an emulator that shares its AVD with another.
+pub fn copy_suffix(serial: &str) -> String {
+    format!(" ({})", serial.trim_start_matches("emulator-"))
 }
 
 /// Points are the unit touches use.
@@ -97,6 +128,12 @@ impl Session {
             Session::Android(_) => None,
         }
     }
+    pub fn serial(&self) -> Option<&str> {
+        match self {
+            Session::Ios(_) => None,
+            Session::Android(e) => e.serial.as_deref(),
+        }
+    }
     pub fn warning(&self) -> Option<&str> {
         match self {
             Session::Ios(_) => None,
@@ -144,18 +181,23 @@ pub fn label(d: &Device) -> String {
     format!("{} · {}", d.name, d.runtime)
 }
 
-/// By UDID, AVD name or adb serial, else by name, preferring a booted one.
-pub fn find<'a>(devices: &'a [Device], key: &str) -> Option<&'a Device> {
-    if let Some(d) = devices.iter().find(|d| d.id == key || d.serial.as_deref() == Some(key)) {
-        return Some(d);
+/// By adb serial, UDID or AVD name, else by name, preferring a booted one. An AVD
+/// or name stands for every running copy.
+pub fn find<'a>(devices: &'a [Device], key: &str) -> Vec<&'a Device> {
+    if let Some(d) = devices.iter().find(|d| d.serial.as_deref() == Some(key)) {
+        return vec![d];
     }
-    let named: Vec<&Device> = devices.iter().filter(|d| d.name.eq_ignore_ascii_case(key)).collect();
-    named.iter().find(|d| d.booted).or(named.first()).copied()
+    let named = || {
+        let named: Vec<&Device> = devices.iter().filter(|d| d.is_called(key)).collect();
+        named.iter().find(|d| d.booted).or(named.first()).copied()
+    };
+    let Some(first) = devices.iter().find(|d| d.id == key).or_else(named) else { return Vec::new() };
+    devices.iter().filter(|d| d.platform == first.platform && d.id == first.id && (d.id == key || d.is_called(key))).collect()
 }
 
 /// Every booted device when keys is empty.
 pub fn resolve(devices: &[Device], keys: &[String]) -> Result<Vec<Device>> {
-    let unknown: Vec<&str> = keys.iter().filter(|k| find(devices, k).is_none()).map(|k| k.as_str()).collect();
+    let unknown: Vec<&str> = keys.iter().filter(|k| find(devices, k).is_empty()).map(|k| k.as_str()).collect();
     if !unknown.is_empty() {
         return Err(Error::new(format!("no simulator or emulator is called {}", unknown.join(", "))));
     }
@@ -164,9 +206,10 @@ pub fn resolve(devices: &[Device], keys: &[String]) -> Result<Vec<Device>> {
         found = devices.iter().filter(|d| d.booted).cloned().collect();
     } else {
         for k in keys {
-            let d = find(devices, k).unwrap();
-            if !found.iter().any(|f| f.id == d.id) {
-                found.push(d.clone());
+            for d in find(devices, k) {
+                if !found.iter().any(|f| f.is(d)) {
+                    found.push(d.clone());
+                }
             }
         }
     }
@@ -220,5 +263,55 @@ pub fn shutdown(d: &Device) {
         Platform::Ios => ios::simctl::shutdown(&d.id),
         Platform::Android => android::platform::shutdown(d),
         Platform::Vega => vega::shutdown(d),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(platform: Platform, id: &str, name: &str, serial: Option<&str>) -> Device {
+        Device {
+            id: id.into(),
+            name: name.into(),
+            runtime: String::new(),
+            booted: serial.is_some(),
+            platform,
+            serial: serial.map(String::from),
+        }
+    }
+
+    fn copies() -> Vec<Device> {
+        vec![
+            device(Platform::Android, "Pixel_9", "Pixel 9 (5554)", Some("emulator-5554")),
+            device(Platform::Android, "Pixel_9", "Pixel 9 (5556)", Some("emulator-5556")),
+            device(Platform::Android, "Tablet", "Tablet", None),
+        ]
+    }
+
+    fn keys(devices: &[Device], wanted: &[&str]) -> Vec<String> {
+        let wanted: Vec<String> = wanted.iter().map(|k| k.to_string()).collect();
+        resolve(devices, &wanted).unwrap().iter().map(|d| d.key().to_string()).collect()
+    }
+
+    #[test]
+    fn a_serial_names_one_copy_and_an_avd_names_them_all() {
+        let all = copies();
+        assert_eq!(keys(&all, &["emulator-5556"]), ["emulator-5556"]);
+        assert_eq!(keys(&all, &["pixel 9 (5556)"]), ["emulator-5556"]);
+        for every in [&["Pixel_9"][..], &["pixel 9"], &[], &["emulator-5554", "Pixel_9"]] {
+            assert_eq!(keys(&all, every), ["emulator-5554", "emulator-5556"]);
+        }
+        assert_eq!(keys(&all, &["Tablet"]), ["Tablet"]);
+        assert!(resolve(&all, &["emulator-5560".into()]).is_err());
+    }
+
+    #[test]
+    fn only_emulator_copies_differ_by_serial() {
+        let all = copies();
+        assert!(!all[0].is(&all[1]));
+        assert!(all[0].is(&device(Platform::Android, "Pixel_9", "Pixel 9", None)));
+        let tv = |serial| device(Platform::Vega, "tv", "Vega TV", Some(serial));
+        assert!(tv("emulator-5554").is(&tv("emulator-5558")));
     }
 }

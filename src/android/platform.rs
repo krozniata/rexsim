@@ -15,22 +15,25 @@ pub async fn devices() -> Vec<Device> {
 }
 
 pub fn shutdown(d: &Device) {
-    let id = d.id.clone();
+    let d = d.clone();
     tokio::spawn(async move {
-        let _ = avd::shutdown(&id).await;
+        let _ = avd::shutdown(&d).await;
     });
 }
 
 pub async fn connect(cancel: &CancellationToken, d: &Device) -> Result<Emulator> {
-    let e = match avd::running(&d.id) {
+    let e = match avd::running(d) {
         Some(e) => e,
         None => avd::boot(cancel, &d.id).await?,
     };
+    let serial = e.adb_serial();
     let client = Client::new(e.port, &e.token).await?;
     let hw = client.wait_booted(cancel, true).await?;
     let warning =
         avd::renders_on_cpu(&hw).then(|| "renders on the CPU and may stutter; restart it by hiding and showing it with ctrl+o".to_string());
-    Ok(Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning))
+    let mut emulator = Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning);
+    emulator.serial = serial;
+    Ok(emulator)
 }
 
 /// A Vega TV. It takes its remote's back as a Linux key code, but home only
@@ -63,6 +66,7 @@ pub struct Emulator {
     pub screen: Screen,
     pub warning: Option<String>,
     pub tv: Option<Tv>,
+    pub serial: Option<String>,
     scale: f64,
     turns: Arc<AtomicUsize>,
 }
@@ -75,6 +79,7 @@ impl Emulator {
             screen,
             warning,
             tv: None,
+            serial: None,
             scale: screen.width / screen.width_points,
             turns: Arc::new(AtomicUsize::new(0)),
         }

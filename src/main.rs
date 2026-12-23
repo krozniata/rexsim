@@ -6,6 +6,7 @@ mod install;
 mod ios;
 mod keys;
 mod paths;
+mod rex;
 mod show;
 mod terminal;
 mod upgrade;

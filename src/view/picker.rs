@@ -48,7 +48,7 @@ pub fn picker_rows(a: &App) -> usize {
     (CHROME_ROWS + list).min((free / 2).max(CHROME_ROWS + MIN_LIST_ROWS))
 }
 
-pub async fn toggle_picker(a: &mut App, select: &str) {
+pub async fn toggle_picker(a: &mut App, select: Option<&Device>) {
     if a.picker.is_some() {
         animate(a, |a| a.picker = None).await;
         return;
@@ -60,12 +60,12 @@ pub async fn toggle_picker(a: &mut App, select: &str) {
             return;
         }
     };
-    let sel = devices.iter().position(|d| d.id == select).unwrap_or(0);
+    let sel = devices.iter().position(|d| select.is_some_and(|s| s.is(d))).unwrap_or(0);
     animate(a, move |a| a.picker = Some(Picker { devices, query: String::new(), sel, offset: 0 })).await;
 }
 
-fn phone_for(a: &App, id: &str) -> Option<usize> {
-    a.phones.iter().position(|p| p.device.id == id)
+fn phone_for(a: &App, d: &Device) -> Option<usize> {
+    a.phones.iter().position(|p| p.device.is(d))
 }
 
 /// Only one device starts at a time.
@@ -73,7 +73,7 @@ async fn toggle_device(a: &mut App) {
     let p = a.picker.as_ref().unwrap();
     let Some(&di) = p.found().get(p.sel) else { return };
     let d = p.devices[di].clone();
-    let shown = phone_for(a, &d.id);
+    let shown = phone_for(a, &d);
     if let Some(i) = shown
         && !matches!(a.phones[i].state, State::Failed { .. })
     {
@@ -104,9 +104,9 @@ async fn toggle_device(a: &mut App) {
     .await;
 }
 
-pub fn mark_shut_down(a: &mut App, id: &str) {
+pub fn mark_shut_down(a: &mut App, stopped: &Device) {
     if let Some(p) = a.picker.as_mut() {
-        for d in p.devices.iter_mut().filter(|d| d.id == id) {
+        for d in p.devices.iter_mut().filter(|d| d.is(stopped)) {
             d.booted = false;
         }
     }
@@ -136,7 +136,7 @@ pub async fn picker_key(a: &mut App, k: &Key) -> bool {
             return true;
         }
         "esc" | "ctrl+o" => {
-            toggle_picker(a, "").await;
+            toggle_picker(a, None).await;
             return true;
         }
         "" => {
@@ -222,7 +222,7 @@ pub fn draw_picker(a: &mut App) {
                 if i == sel {
                     bg = vec![pal.chip, "1"];
                 }
-                let shown = a.phones.iter().any(|q| q.device.id == d.id);
+                let shown = a.phones.iter().any(|q| q.device.is(d));
                 let name = sgr(&[bg.as_slice(), &[if shown { pal.text } else { pal.dim }]].concat());
                 spread(&d.name, &d.runtime, inner, &name, &sgr(&[bg.as_slice(), &[pal.dim]].concat()))
             }

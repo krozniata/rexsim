@@ -8,6 +8,7 @@ use super::theme::{DARK, LIGHT, Palette, color_of, luminance, sgr};
 use crate::device::{self, Device, Platform, label, resolve};
 use crate::error::{Error, Result};
 use crate::keys;
+use crate::rex;
 use crate::show::{self, Reply};
 use crate::terminal::input::{self, InputEvent, Key};
 use crate::terminal::kitty::{self, Placer};
@@ -167,7 +168,7 @@ impl App {
     async fn run(&mut self) -> Result<()> {
         self.update_size();
         self.t.enable_input();
-        self.serve();
+        self.serve().await;
         {
             let (tx, version) = (self.tx.clone(), self.opts.version.clone());
             tokio::spawn(async move {
@@ -183,7 +184,7 @@ impl App {
         self.update_size();
         self.relayout();
         if self.phones.is_empty() {
-            toggle_picker(self, "").await;
+            toggle_picker(self, None).await;
         }
 
         let tx = self.tx.clone();
@@ -255,8 +256,8 @@ impl App {
     }
 
     /// Serves from the start, so a second `rexsim show` during startup reuses this pane.
-    fn serve(&mut self) {
-        let Ok(session) = std::env::var("REX_SESSION") else { return };
+    async fn serve(&mut self) {
+        let session = rex::session().await;
         if session.is_empty() {
             return;
         }
@@ -285,29 +286,31 @@ impl App {
 
     /// A stopped phone is replaced, since a test run may have restarted its device.
     async fn show(&mut self, keys: &[String]) -> Reply {
-        let wanted = match device::devices(&self.abort).await.and_then(|d| resolve(&d, keys)) {
+        let listed = match device::devices(&self.abort).await {
+            Ok(d) => d,
+            Err(e) => return Reply::Err(e.0),
+        };
+        let wanted = match resolve(&listed, keys) {
             Ok(w) => w,
             Err(e) => return Reply::Err(e.0),
         };
-        let stale: Vec<u64> = self
-            .phones
-            .iter()
-            .filter(|p| matches!(p.state, State::Failed { .. }) && wanted.iter().any(|d| d.id == p.device.id))
-            .map(|p| p.id)
-            .collect();
+        // A restarted emulator can come back on another port.
+        let replaced = |p: &Device| wanted.iter().any(|d| d.is(p) || (d.id == p.id && !listed.iter().any(|l| l.is(p))));
+        let stale: Vec<u64> =
+            self.phones.iter().filter(|p| matches!(p.state, State::Failed { .. }) && replaced(&p.device)).map(|p| p.id).collect();
         for id in stale {
             self.forget(id);
         }
-        let fresh: Vec<Device> = wanted.iter().filter(|d| !self.phones.iter().any(|p| p.device.id == d.id)).cloned().collect();
+        let fresh: Vec<Device> = wanted.iter().filter(|d| !self.phones.iter().any(|p| p.device.is(d))).cloned().collect();
         let added = self.add(fresh);
-        if let Some(p) = self.phones.iter().find(|p| p.device.id == wanted[0].id) {
+        if let Some(p) = self.phones.iter().find(|p| p.device.is(&wanted[0])) {
             self.focus = Some(p.id);
         }
         if self.phones.len() < 2 {
             self.solo = false;
         }
         if self.picker.is_some() {
-            toggle_picker(self, "").await;
+            toggle_picker(self, None).await;
         } else {
             self.relayout();
         }
@@ -357,6 +360,9 @@ impl App {
                         }
                     }
                 });
+                if let Some(serial) = session.serial() {
+                    self.phones[i].device.serial = Some(serial.to_string());
+                }
                 self.phones[i].input = Some(itx);
                 self.phones[i].state = State::Ready { session };
             }
@@ -368,8 +374,8 @@ impl App {
             self.flash(&msg);
         }
         if matches!(self.phones[i].state, State::Failed { .. }) {
-            let id = self.phones[i].device.id.clone();
-            self.offer_devices(&id).await;
+            let device = self.phones[i].device.clone();
+            self.offer_devices(&device).await;
         }
     }
 
@@ -378,15 +384,15 @@ impl App {
         self.phones[i].fail(err.0.clone());
         let msg = format!("{}: {}", self.phones[i].device.name, err.0);
         self.flash(&msg);
-        let did = self.phones[i].device.id.clone();
-        self.offer_devices(&did).await;
+        let device = self.phones[i].device.clone();
+        self.offer_devices(&device).await;
     }
 
-    async fn offer_devices(&mut self, stopped: &str) {
+    async fn offer_devices(&mut self, stopped: &Device) {
         if self.picker.is_some() || self.phones.iter().any(|p| !matches!(p.state, State::Failed { .. })) {
             return;
         }
-        toggle_picker(self, stopped).await;
+        toggle_picker(self, Some(stopped)).await;
     }
 
     fn update_size(&mut self) -> bool {
@@ -632,7 +638,7 @@ impl App {
                 return;
             }
             "shift+tab" => self.next_tab().await,
-            "ctrl+o" => toggle_picker(self, "").await,
+            "ctrl+o" => toggle_picker(self, None).await,
             "ctrl+x" => {
                 if let Some(id) = self.focus {
                     self.shut_down(id).await;
@@ -710,7 +716,7 @@ impl App {
             self.solo = false;
         }
         let device = p.device.clone();
-        mark_shut_down(self, &device.id);
+        mark_shut_down(self, &device);
         self.set_status(&format!("Shutting down {}", device.name));
         tokio::spawn(async move {
             p.close().await;
@@ -746,7 +752,7 @@ impl App {
                 })
                 .await
             }
-            Tab::Add => toggle_picker(self, "").await,
+            Tab::Add => toggle_picker(self, None).await,
         }
     }
 
@@ -780,13 +786,13 @@ impl App {
     /// Works on a phone that is still starting or has failed, too. The device list
     /// opens once none is left.
     async fn shut_down(&mut self, id: u64) {
-        let device = self.phone_mut(id).map(|p| p.device.id.clone());
+        let device = self.phone_mut(id).map(|p| p.device.clone());
         self.switch(|a| a.remove_phone(id)).await;
         if self.phones.is_empty()
             && self.picker.is_none()
             && let Some(d) = device
         {
-            toggle_picker(self, &d).await;
+            toggle_picker(self, Some(&d)).await;
         }
     }
 
