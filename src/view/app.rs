@@ -376,7 +376,10 @@ impl App {
     async fn pick_up(&mut self, listed: Vec<Device>) {
         let running: Vec<Device> = listed.iter().filter(|d| d.booted).cloned().collect();
         let started: Vec<Device> = running.iter().filter(|d| !self.running.iter().any(|r| r.is(d))).cloned().collect();
-        self.running = running;
+        // A failed simctl leaves out every simulator, which doesn't mean that they stopped.
+        let unlisted = !listed.iter().any(|d| d.platform == Platform::Ios);
+        let kept = self.running.drain(..).filter(|d| unlisted && d.platform == Platform::Ios);
+        self.running = running.into_iter().chain(kept.collect::<Vec<_>>()).collect();
         let was_empty = self.phones.is_empty();
         let added = self.add_missing(&listed, &started);
         let Some(&first) = added.first() else { return };

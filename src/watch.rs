@@ -19,7 +19,7 @@ pub fn spawn(changed: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         loop {
             // Watching starts before the call, so no change falls between the two.
-            let watched = watch(&folders());
+            let watched = watch(&paths());
             changed();
             match watched {
                 Some((queue, _open)) if next(&queue) => {}
@@ -29,15 +29,17 @@ pub fn spawn(changed: impl Fn() + Send + 'static) {
     });
 }
 
-fn folders() -> Vec<PathBuf> {
+/// An emulator can add its port to its file later, so those files count too.
+fn paths() -> Vec<PathBuf> {
     let simulators = home().join("Library/Developer/CoreSimulator/Devices");
-    let each = std::fs::read_dir(&simulators).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir());
-    each.chain([simulators.clone(), discovery_dir()]).collect()
+    let emulators = discovery_dir();
+    let inside = [&simulators, &emulators].into_iter().flat_map(std::fs::read_dir).flatten().flatten().map(|e| e.path());
+    inside.chain([simulators.clone(), emulators.clone()]).collect()
 }
 
-fn watch(folders: &[PathBuf]) -> Option<(OwnedFd, Vec<OwnedFd>)> {
+fn watch(paths: &[PathBuf]) -> Option<(OwnedFd, Vec<OwnedFd>)> {
     let queue = owned(unsafe { libc::kqueue() })?;
-    let open: Vec<OwnedFd> = folders.iter().filter_map(|p| open(p)).collect();
+    let open: Vec<OwnedFd> = paths.iter().filter_map(|p| open(p)).collect();
     for fd in &open {
         let event = libc::kevent {
             ident: fd.as_raw_fd() as usize,
@@ -52,7 +54,7 @@ fn watch(folders: &[PathBuf]) -> Option<(OwnedFd, Vec<OwnedFd>)> {
     (!open.is_empty()).then_some((queue, open))
 }
 
-/// Blocks until a watched folder changes.
+/// Blocks until a watched path changes.
 fn next(queue: &OwnedFd) -> bool {
     let mut event = unsafe { std::mem::zeroed::<libc::kevent>() };
     loop {
