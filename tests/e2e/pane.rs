@@ -181,12 +181,13 @@ fn choosing_a_shown_device_shuts_it_down() {
 fn the_plus_opens_the_list_and_a_click_chooses() {
     let w = World::new();
     w.emulator("Pixel_9", "Pixel 9", FIRST);
+    let udid = w.simulator("iPhone 17", "26.1", false);
+    let _companion = w.companion(&udid, SECOND, (402, 874));
     let pane = w.pane().open();
     pane.wait_picture(RED);
-    w.emulator("Pixel_8", "Pixel 8", SECOND);
     pane.click_text("+");
     pane.wait("the device list", |s| s.picker_open());
-    pane.click_text("Pixel 8");
+    pane.click_text("iPhone 17");
     pane.wait("both devices", |s| s.shows(RED) && s.shows(GREEN) && !s.picker_open());
 }
 

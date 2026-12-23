@@ -151,9 +151,8 @@ fn a_simulator_stopped_elsewhere_is_noticed() {
     pane.wait_picture(RED);
     assert!(w.finish(w.command("xcrun").args(["simctl", "shutdown", &udid])).ok);
     c.fail();
+    pane.wait_text("iPhone 17 stopped");
     pane.wait("the device list", |s| s.picker_open());
-    pane.press(ESC);
-    pane.wait_text("shut down");
 }
 
 #[test]

@@ -6,11 +6,13 @@ mod install;
 mod ios;
 mod keys;
 mod paths;
+mod rex;
 mod show;
 mod terminal;
 mod upgrade;
 mod vega;
 mod view;
+mod watch;
 
 use error::{Error, Result};
 

@@ -5,6 +5,7 @@ use crate::device::{devices, label, resolve};
 use crate::error::{Error, Result};
 use crate::exec::run;
 use crate::paths::socket_dir;
+use crate::rex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::MetadataExt;
@@ -136,9 +137,9 @@ pub async fn request(path: &Path, show: &[String]) -> Result<Option<Reply>> {
 const PANE_TIMEOUT: Duration = Duration::from_millis(3000);
 
 pub async fn show(keys: &[String]) -> Result<()> {
-    let session = std::env::var("REX_SESSION").unwrap_or_default();
+    let session = rex::session().await;
     if session.is_empty() {
-        return Err(Error::new("rexsim show runs inside Rex, which sets REX_SESSION"));
+        return Err(Error::new("rexsim show runs inside a Rex pane"));
     }
     let path = control_path(&session)?;
     match request(&path, keys).await? {
@@ -155,7 +156,7 @@ pub async fn show(keys: &[String]) -> Result<()> {
 
     let block = std::env::var("REX_BLOCK").unwrap_or_default();
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-    let ids = chosen.iter().map(|d| d.id.as_str()).collect::<Vec<_>>().join(",");
+    let ids = chosen.iter().map(|d| d.key(&all)).collect::<Vec<_>>().join(",");
     let mut cmd: Vec<&str> = vec!["rex", "split", "-s", &session];
     if !block.is_empty() {
         cmd.extend(["-b", &block]);

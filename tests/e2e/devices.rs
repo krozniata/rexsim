@@ -43,9 +43,8 @@ fn a_device_closed_elsewhere_is_reported_and_the_list_opens() {
     let pane = w.pane().open();
     pane.wait_picture(RED);
     e.quit();
+    pane.wait_text("Pixel 9 stopped");
     pane.wait("the device list on the stopped device", |s| s.picker_open() && s.selected().contains("Pixel 9"));
-    pane.press(ESC);
-    pane.wait_text("shut down");
 }
 
 #[test]

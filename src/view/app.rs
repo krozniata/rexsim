@@ -1,4 +1,4 @@
-use super::chrome::{TOP_ROWS, Tab, active_tab, draw_chrome, tab_order};
+use super::chrome::{TOP_ROWS, Tab, active_tab, draw_chrome, draw_starting, tab_order};
 use super::layout::{Rect, compute_layout};
 use super::phone::{Action, Connection, Phone, State, ViewFrame};
 use super::picker::{Picker, mark_shut_down, picker_key, picker_paste, picker_rows, toggle_picker};
@@ -8,17 +8,19 @@ use super::theme::{DARK, LIGHT, Palette, color_of, luminance, sgr};
 use crate::device::{self, Device, Platform, label, resolve};
 use crate::error::{Error, Result};
 use crate::keys;
+use crate::rex;
 use crate::show::{self, Reply};
 use crate::terminal::input::{self, InputEvent, Key};
 use crate::terminal::kitty::{self, Placer};
 use crate::terminal::term::{Size, Terminal};
 use crate::upgrade::available_upgrade;
+use crate::watch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub struct Options {
@@ -31,19 +33,25 @@ pub enum AppEvent {
     Input(InputEvent),
     Ready,
     Failure { id: u64, err: Error },
+    Stopped(u64),
     Winch,
     Tick,
     Wheel,
+    Found { id: u64, serial: String },
     Dialed(Connection),
     Error(String),
     Show { keys: Vec<String>, reply: oneshot::Sender<Reply> },
+    Listed(Vec<Device>),
     Upgrade(String),
     Quit,
 }
 
 const STATUS_TIME: Duration = Duration::from_millis(4000);
 const STREAM_FPS: f64 = 60.0;
+const SPIN_STEP: Duration = Duration::from_millis(16);
 const FETCH_TIMEOUT: Duration = Duration::from_millis(200);
+/// One start or stop changes several files.
+const SETTLE_TIME: Duration = Duration::from_millis(300);
 const THEME_TIMEOUT: Duration = Duration::from_millis(300);
 const THEME_RETRY: Duration = Duration::from_millis(50);
 
@@ -114,6 +122,8 @@ pub struct App {
     pub pal: &'static Palette,
     pub phones: Vec<Phone>,
     pub focus: Option<u64>,
+    /// The devices that ran when last listed; one that isn't here has just started.
+    running: Vec<Device>,
     /// Shows only the focused phone, as its tab does.
     pub solo: bool,
     added: u64,
@@ -128,6 +138,7 @@ pub struct App {
     /// Placements of removed phones, deleted on the next redraw.
     pub gone: Vec<Placer>,
     quit: bool,
+    pub started: Instant,
 
     pub status: String,
     pub status_until: Option<Instant>,
@@ -147,6 +158,7 @@ impl App {
             pal: &DARK,
             phones: Vec::new(),
             focus: None,
+            running: Vec::new(),
             solo: false,
             added: 0,
             syncs: 0,
@@ -158,6 +170,7 @@ impl App {
             pointer: Pointer::default(),
             gone: Vec::new(),
             quit: false,
+            started: Instant::now(),
             status: String::new(),
             status_until: None,
             upgrade: None,
@@ -167,7 +180,7 @@ impl App {
     async fn run(&mut self) -> Result<()> {
         self.update_size();
         self.t.enable_input();
-        self.serve();
+        self.serve().await;
         {
             let (tx, version) = (self.tx.clone(), self.opts.version.clone());
             tokio::spawn(async move {
@@ -183,8 +196,10 @@ impl App {
         self.update_size();
         self.relayout();
         if self.phones.is_empty() {
-            toggle_picker(self, "").await;
+            toggle_picker(self, None).await;
         }
+
+        self.watch_devices();
 
         let tx = self.tx.clone();
         self.tick = Some(tokio::spawn(async move {
@@ -197,11 +212,26 @@ impl App {
                 }
             }
         }));
+        let mut spin = tokio::time::interval(SPIN_STEP);
+        spin.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let Some(ev) = self.rx.recv().await else { return Ok(()) };
+            let ev = tokio::select! {
+                ev = self.rx.recv() => ev,
+                _ = spin.tick(), if self.phones.iter().any(|p| matches!(p.state, State::Connecting { .. })) => {
+                    draw_starting(self, false);
+                    continue;
+                }
+            };
+            let Some(ev) = ev else { return Ok(()) };
             match ev {
                 AppEvent::Quit => return Ok(()),
                 AppEvent::Failure { id, err } => self.stream_failed(id, err).await,
+                AppEvent::Found { id, serial } => {
+                    if let Some(p) = self.phone_mut(id) {
+                        p.device.serial = Some(serial);
+                    }
+                }
+                AppEvent::Stopped(id) => self.dismiss(id).await,
                 AppEvent::Ready => {
                     self.ready.store(false, Ordering::SeqCst);
                     for i in 0..self.phones.len() {
@@ -239,6 +269,7 @@ impl App {
                     let r = self.show(&keys).await;
                     let _ = reply.send(r);
                 }
+                AppEvent::Listed(devices) => self.pick_up(devices).await,
                 AppEvent::Upgrade(v) => self.upgrade = Some(v),
             }
         }
@@ -255,8 +286,8 @@ impl App {
     }
 
     /// Serves from the start, so a second `rexsim show` during startup reuses this pane.
-    fn serve(&mut self) {
-        let Ok(session) = std::env::var("REX_SESSION") else { return };
+    async fn serve(&mut self) {
+        let session = rex::session().await;
         if session.is_empty() {
             return;
         }
@@ -274,6 +305,7 @@ impl App {
 
     async fn first_devices(&mut self) -> Result<Vec<Device>> {
         let devices = device::devices(&self.abort).await?;
+        self.running = devices.iter().filter(|d| d.booted).cloned().collect();
         if !self.opts.ids.is_empty() {
             return resolve(&devices, &self.opts.ids);
         }
@@ -285,34 +317,80 @@ impl App {
 
     /// A stopped phone is replaced, since a test run may have restarted its device.
     async fn show(&mut self, keys: &[String]) -> Reply {
-        let wanted = match device::devices(&self.abort).await.and_then(|d| resolve(&d, keys)) {
+        let listed = match device::devices(&self.abort).await {
+            Ok(d) => d,
+            Err(e) => return Reply::Err(e.0),
+        };
+        let wanted = match resolve(&listed, keys) {
             Ok(w) => w,
             Err(e) => return Reply::Err(e.0),
         };
-        let stale: Vec<u64> = self
-            .phones
-            .iter()
-            .filter(|p| matches!(p.state, State::Failed { .. }) && wanted.iter().any(|d| d.id == p.device.id))
-            .map(|p| p.id)
-            .collect();
-        for id in stale {
-            self.forget(id);
-        }
-        let fresh: Vec<Device> = wanted.iter().filter(|d| !self.phones.iter().any(|p| p.device.id == d.id)).cloned().collect();
-        let added = self.add(fresh);
-        if let Some(p) = self.phones.iter().find(|p| p.device.id == wanted[0].id) {
+        let added = self.add_missing(&listed, &wanted);
+        if let Some(p) = self.phones.iter().find(|p| p.device.is(&wanted[0])) {
             self.focus = Some(p.id);
         }
         if self.phones.len() < 2 {
             self.solo = false;
         }
         if self.picker.is_some() {
-            toggle_picker(self, "").await;
+            toggle_picker(self, None).await;
         } else {
             self.relayout();
         }
         let names = wanted.iter().map(label).collect::<Vec<_>>().join(", ");
         Reply::Ok(if added.is_empty() { format!("already showing {names}") } else { format!("showing {names}") })
+    }
+
+    fn add_missing(&mut self, listed: &[Device], wanted: &[Device]) -> Vec<u64> {
+        // A restarted emulator can come back on another port.
+        let replaced = |p: &Device| wanted.iter().any(|d| d.is(p) || (d.id == p.id && !listed.iter().any(|l| l.is(p))));
+        let stale: Vec<u64> =
+            self.phones.iter().filter(|p| matches!(p.state, State::Failed { .. }) && replaced(&p.device)).map(|p| p.id).collect();
+        for id in stale {
+            self.forget(id);
+        }
+        let fresh = wanted.iter().filter(|d| !self.phones.iter().any(|p| p.device.is(d))).cloned().collect();
+        self.add(fresh)
+    }
+
+    /// Lists the devices after each change, away from the event loop.
+    fn watch_devices(&self) {
+        let changed = Arc::new(Notify::new());
+        let notify = changed.clone();
+        watch::spawn(move || notify.notify_one());
+        let (tx, abort) = (self.tx.clone(), self.abort.clone());
+        tokio::spawn(async move {
+            loop {
+                changed.notified().await;
+                tokio::time::sleep(SETTLE_TIME).await;
+                if let Ok(devices) = device::devices(&abort).await
+                    && tx.send(AppEvent::Listed(devices)).is_err()
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Shows the devices that have started, without taking focus.
+    async fn pick_up(&mut self, listed: Vec<Device>) {
+        let running: Vec<Device> = listed.iter().filter(|d| d.booted).cloned().collect();
+        let started: Vec<Device> = running.iter().filter(|d| !self.running.iter().any(|r| r.is(d))).cloned().collect();
+        // A failed simctl leaves out every simulator, which doesn't mean that they stopped.
+        let unlisted = !listed.iter().any(|d| d.platform == Platform::Ios);
+        let kept = self.running.drain(..).filter(|d| unlisted && d.platform == Platform::Ios);
+        self.running = running.into_iter().chain(kept.collect::<Vec<_>>()).collect();
+        let was_empty = self.phones.is_empty();
+        let added = self.add_missing(&listed, &started);
+        let Some(&first) = added.first() else { return };
+        if self.focus_phone().is_none() {
+            self.focus = Some(first);
+        }
+        if was_empty && self.picker.is_some() {
+            toggle_picker(self, None).await;
+        } else {
+            self.relayout();
+        }
     }
 
     /// Each phone gets fresh image ids, so a closed phone's images can't pass for a new one's.
@@ -358,9 +436,17 @@ impl App {
                     }
                 });
                 self.phones[i].input = Some(itx);
+                self.phones[i].device.booted = true;
                 self.phones[i].state = State::Ready { session };
             }
-            Err(e) => self.phones[i].state = State::Failed { reason: e.0, session: None },
+            Err(e) => {
+                let p = &mut self.phones[i];
+                // The AVD may come up on another port next time.
+                if !p.device.booted {
+                    p.device.stopped();
+                }
+                p.state = State::Failed { reason: e.0, session: None };
+            }
         }
         self.relayout();
         if let Some(w) = warning {
@@ -368,8 +454,12 @@ impl App {
             self.flash(&msg);
         }
         if matches!(self.phones[i].state, State::Failed { .. }) {
-            let id = self.phones[i].device.id.clone();
-            self.offer_devices(&id).await;
+            let device = self.phones[i].device.clone();
+            // One that rexsim failed to start keeps its phone, which shows why.
+            if device.booted {
+                self.phones[i].watch(&self.abort, self.tx.clone());
+            }
+            self.offer_devices(&device).await;
         }
     }
 
@@ -378,15 +468,29 @@ impl App {
         self.phones[i].fail(err.0.clone());
         let msg = format!("{}: {}", self.phones[i].device.name, err.0);
         self.flash(&msg);
-        let did = self.phones[i].device.id.clone();
-        self.offer_devices(&did).await;
+        let device = self.phones[i].device.clone();
+        self.phones[i].watch(&self.abort, self.tx.clone());
+        self.offer_devices(&device).await;
     }
 
-    async fn offer_devices(&mut self, stopped: &str) {
+    /// A device that was shut down elsewhere leaves the pane; one still running
+    /// keeps its phone, to reconnect.
+    async fn dismiss(&mut self, id: u64) {
+        let Some(mut p) = self.drop_phone(id) else { return };
+        let device = p.device.clone();
+        tokio::spawn(async move { p.close().await });
+        self.relayout();
+        self.flash(&format!("{} stopped", device.name));
+        if self.phones.is_empty() && self.picker.is_none() {
+            toggle_picker(self, Some(&device)).await;
+        }
+    }
+
+    async fn offer_devices(&mut self, stopped: &Device) {
         if self.picker.is_some() || self.phones.iter().any(|p| !matches!(p.state, State::Failed { .. })) {
             return;
         }
-        toggle_picker(self, stopped).await;
+        toggle_picker(self, Some(stopped)).await;
     }
 
     fn update_size(&mut self) -> bool {
@@ -632,7 +736,7 @@ impl App {
                 return;
             }
             "shift+tab" => self.next_tab().await,
-            "ctrl+o" => toggle_picker(self, "").await,
+            "ctrl+o" => toggle_picker(self, None).await,
             "ctrl+x" => {
                 if let Some(id) = self.focus {
                     self.shut_down(id).await;
@@ -694,23 +798,29 @@ impl App {
         Some(p)
     }
 
-    pub fn restart(&mut self, id: u64) -> u64 {
-        let device = self.phones[self.index(id).unwrap()].device.clone();
+    /// With the device as listed now, since it may have stopped or moved to another port.
+    pub fn restart(&mut self, id: u64, device: Device) -> u64 {
         self.forget(id);
         self.add(vec![device])[0]
     }
 
-    pub fn remove_phone(&mut self, id: u64) {
-        let Some(i) = self.index(id) else { return };
-        let Some(mut p) = self.take_phone(id) else { return };
+    /// Hands focus to a neighbour.
+    fn drop_phone(&mut self, id: u64) -> Option<Phone> {
+        let i = self.index(id)?;
+        let p = self.take_phone(id)?;
         if self.focus == Some(id) {
             self.focus = self.phones.get(i.min(self.phones.len().saturating_sub(1))).map(|p| p.id);
         }
         if self.phones.len() < 2 {
             self.solo = false;
         }
+        mark_shut_down(self, &p.device);
+        Some(p)
+    }
+
+    pub fn remove_phone(&mut self, id: u64) {
+        let Some(mut p) = self.drop_phone(id) else { return };
         let device = p.device.clone();
-        mark_shut_down(self, &device.id);
         self.set_status(&format!("Shutting down {}", device.name));
         tokio::spawn(async move {
             p.close().await;
@@ -746,7 +856,7 @@ impl App {
                 })
                 .await
             }
-            Tab::Add => toggle_picker(self, "").await,
+            Tab::Add => toggle_picker(self, None).await,
         }
     }
 
@@ -780,13 +890,13 @@ impl App {
     /// Works on a phone that is still starting or has failed, too. The device list
     /// opens once none is left.
     async fn shut_down(&mut self, id: u64) {
-        let device = self.phone_mut(id).map(|p| p.device.id.clone());
+        let device = self.phone_mut(id).map(|p| p.device.clone());
         self.switch(|a| a.remove_phone(id)).await;
         if self.phones.is_empty()
             && self.picker.is_none()
             && let Some(d) = device
         {
-            toggle_picker(self, &d).await;
+            toggle_picker(self, Some(&d)).await;
         }
     }
 

@@ -28,6 +28,22 @@ impl Picker {
         self.found().into_iter().map(|i| &self.devices[i]).collect()
     }
 
+    /// One of several copies of an AVD goes, since only the AVD can be started again.
+    fn mark_stopped(&mut self, stopped: &Device) {
+        let same = |d: &Device| d.platform == stopped.platform && d.id == stopped.id;
+        if self.devices.iter().filter(|d| same(d)).count() < 2 {
+            self.devices.iter_mut().filter(|d| d.is(stopped)).for_each(Device::stopped);
+            return;
+        }
+        let Some(gone) = self.devices.iter().position(|d| same(d) && d.serial.is_some() && d.serial == stopped.serial) else { return };
+        if let Some(at) = self.found().iter().position(|&i| i == gone)
+            && at < self.sel
+        {
+            self.sel -= 1;
+        }
+        self.devices.remove(gone);
+    }
+
     fn found(&self) -> Vec<usize> {
         let q = self.query.to_lowercase();
         (0..self.devices.len())
@@ -48,7 +64,7 @@ pub fn picker_rows(a: &App) -> usize {
     (CHROME_ROWS + list).min((free / 2).max(CHROME_ROWS + MIN_LIST_ROWS))
 }
 
-pub async fn toggle_picker(a: &mut App, select: &str) {
+pub async fn toggle_picker(a: &mut App, select: Option<&Device>) {
     if a.picker.is_some() {
         animate(a, |a| a.picker = None).await;
         return;
@@ -60,12 +76,12 @@ pub async fn toggle_picker(a: &mut App, select: &str) {
             return;
         }
     };
-    let sel = devices.iter().position(|d| d.id == select).unwrap_or(0);
+    let sel = devices.iter().position(|d| select.is_some_and(|s| s.is(d))).unwrap_or(0);
     animate(a, move |a| a.picker = Some(Picker { devices, query: String::new(), sel, offset: 0 })).await;
 }
 
-fn phone_for(a: &App, id: &str) -> Option<usize> {
-    a.phones.iter().position(|p| p.device.id == id)
+fn phone_for(a: &App, d: &Device) -> Option<usize> {
+    a.phones.iter().position(|p| p.device.is(d))
 }
 
 /// Only one device starts at a time.
@@ -73,7 +89,7 @@ async fn toggle_device(a: &mut App) {
     let p = a.picker.as_ref().unwrap();
     let Some(&di) = p.found().get(p.sel) else { return };
     let d = p.devices[di].clone();
-    let shown = phone_for(a, &d.id);
+    let shown = phone_for(a, &d);
     if let Some(i) = shown
         && !matches!(a.phones[i].state, State::Failed { .. })
     {
@@ -95,7 +111,7 @@ async fn toggle_device(a: &mut App) {
     let old = shown.map(|i| a.phones[i].id);
     animate(a, move |a| {
         let id = match old {
-            Some(id) => a.restart(id),
+            Some(id) => a.restart(id, d),
             None => a.add(vec![d])[0],
         };
         a.focus = Some(id);
@@ -104,11 +120,9 @@ async fn toggle_device(a: &mut App) {
     .await;
 }
 
-pub fn mark_shut_down(a: &mut App, id: &str) {
+pub fn mark_shut_down(a: &mut App, stopped: &Device) {
     if let Some(p) = a.picker.as_mut() {
-        for d in p.devices.iter_mut().filter(|d| d.id == id) {
-            d.booted = false;
-        }
+        p.mark_stopped(stopped);
     }
 }
 
@@ -136,7 +150,7 @@ pub async fn picker_key(a: &mut App, k: &Key) -> bool {
             return true;
         }
         "esc" | "ctrl+o" => {
-            toggle_picker(a, "").await;
+            toggle_picker(a, None).await;
             return true;
         }
         "" => {
@@ -222,7 +236,7 @@ pub fn draw_picker(a: &mut App) {
                 if i == sel {
                     bg = vec![pal.chip, "1"];
                 }
-                let shown = a.phones.iter().any(|q| q.device.id == d.id);
+                let shown = a.phones.iter().any(|q| q.device.is(d));
                 let name = sgr(&[bg.as_slice(), &[if shown { pal.text } else { pal.dim }]].concat());
                 spread(&d.name, &d.runtime, inner, &name, &sgr(&[bg.as_slice(), &[pal.dim]].concat()))
             }
@@ -247,4 +261,30 @@ fn fit(s: &str, n: usize) -> String {
     let s = clip(s, n);
     let pad = n - width(&s);
     s + &" ".repeat(pad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::Platform;
+
+    #[test]
+    fn a_stopped_copy_leaves_the_list_and_the_last_becomes_the_avd() {
+        let copy = |port: u16| Device {
+            id: "Pixel".into(),
+            name: format!("Pixel ({port})"),
+            runtime: String::new(),
+            booted: true,
+            platform: Platform::Android,
+            serial: Some(format!("emulator-{port}")),
+        };
+        let mut p = Picker { devices: vec![copy(5554), copy(5556)], query: String::new(), sel: 1, offset: 0 };
+        p.mark_stopped(&copy(5554));
+        assert_eq!((p.devices.len(), p.sel, p.devices[0].name.as_str()), (1, 0, "Pixel (5556)"));
+        p.mark_stopped(&copy(5554));
+        assert!(p.devices[0].booted);
+        p.mark_stopped(&copy(5556));
+        let d = &p.devices[0];
+        assert_eq!((d.name.as_str(), d.booted, d.serial.as_deref()), ("Pixel", false, None));
+    }
 }

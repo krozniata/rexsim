@@ -33,6 +33,13 @@ pub fn sgr(params: &[&str]) -> String {
     format!("\x1b[0;{}m", params.join(";"))
 }
 
+/// Between two of a palette's foreground colors; t is 0 to 1.
+pub fn blend(from: &str, to: &str, t: f64) -> String {
+    let rgb = |s: &str| s.split(';').skip(2).map(|n| n.parse().unwrap_or(0.0)).collect::<Vec<f64>>();
+    let mix: Vec<String> = rgb(from).iter().zip(rgb(to)).map(|(a, b)| (a + (b - a) * t).round().to_string()).collect();
+    format!("38;2;{}", mix.join(";"))
+}
+
 pub type Rgb = [u8; 3];
 
 /// Each channel has one to four hex digits, as in rgb:1e1e/1e1e/2020.

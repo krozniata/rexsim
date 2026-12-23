@@ -15,19 +15,27 @@ pub async fn devices() -> Vec<Device> {
 }
 
 pub fn shutdown(d: &Device) {
-    let id = d.id.clone();
+    let d = d.clone();
     tokio::spawn(async move {
-        let _ = avd::shutdown(&id).await;
+        let _ = avd::shutdown(&d).await;
     });
 }
 
-pub async fn connect(cancel: &CancellationToken, d: &Device) -> Result<Emulator> {
-    let e = match avd::running(&d.id) {
+/// found gets the serial before Android has booted, so the emulator can be told
+/// from other copies of its AVD meanwhile.
+pub async fn connect(cancel: &CancellationToken, d: &Device, found: &(dyn Fn(String) + Send + Sync)) -> Result<Emulator> {
+    let e = match avd::running(d) {
         Some(e) => e,
         None => avd::boot(cancel, &d.id).await?,
     };
+    if let Some(s) = e.adb_serial() {
+        found(s);
+    }
     let client = Client::new(e.port, &e.token).await?;
-    let hw = client.wait_booted(cancel, true).await?;
+    let hw = tokio::select! {
+        r = client.wait_booted(cancel, true) => r?,
+        _ = avd::gone(&e) => return Err(Error::new("the emulator stopped while it was starting")),
+    };
     let warning =
         avd::renders_on_cpu(&hw).then(|| "renders on the CPU and may stutter; restart it by hiding and showing it with ctrl+o".to_string());
     Ok(Emulator::new(client, d.runtime.clone(), avd::screen_of(&hw)?, warning))
